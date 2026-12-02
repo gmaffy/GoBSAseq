@@ -180,7 +180,9 @@ func parseSample(col []byte, fi *formatIndex, nAlleles int, rs *rawSample, adBuf
 		switch i {
 		case fi.gt:
 			gtBuf = gtBuf[:0]
-			if !(len(v) == 0 || (len(v) == 1 && v[0] == '.')) {
+			if len(v) == 0 || (len(v) == 1 && v[0] == '.') {
+				gtBuf = append(gtBuf, -1)
+			} else {
 				start := 0
 				for k := 0; k <= len(v); k++ {
 					if k == len(v) || v[k] == '/' || v[k] == '|' {

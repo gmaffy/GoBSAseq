@@ -361,6 +361,9 @@ func bsaseq(cfg *utils.AnalysisConfig, hfcfg *utils.HardFilterConfig, btype stri
 		}
 	}
 	color.Green("Final QTLs: %d consensus, %d loci with partial support", nCons, len(final)-nCons)
+	if warn := invertedPolarityWarning(cfg.SignedDeltaSI(btype), btype, final); warn != "" {
+		color.Yellow("%s", warn)
+	}
 
 	fmt.Printf("-------------------------------------------------------------------------------------------------\n\n")
 
@@ -387,6 +390,32 @@ func bsaseq(cfg *utils.AnalysisConfig, hfcfg *utils.HardFilterConfig, btype stri
 	}
 
 	return nil
+}
+
+func invertedPolarityWarning(signed bool, btype string, final []stats.FinalQTL) string {
+	if !signed {
+		return ""
+	}
+	nPos, nNeg := 0, 0
+	for _, q := range final {
+		if !q.Consensus {
+			continue
+		}
+		switch q.Direction {
+		case "+":
+			nPos++
+		case "−", "-":
+			nNeg++
+		}
+	}
+	if nNeg == 0 || nPos > 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"Polarity note (%s): all %d consensus QTL(s) have negative ΔSI direction (−), meaning the High bulk is enriched for the Low-parent allele (and/or the Low bulk for the High-parent allele). "+
+			"If this is unexpected for your trait polarity, verify that High/Low parent and High/Low bulk labels are not swapped (or that a single parent was not assigned to the opposite phenotypic role).",
+		btype, nNeg,
+	)
 }
 
 func filePathExists(theFile string) bool {

@@ -108,12 +108,15 @@ func smallNullRaw() []BSAstats {
 	return raw
 }
 
-// On fresh null genomes (not those that fitted the model) both components
-// are close to N(0, 1), their correlation is close to the model's r, and
-// DsiGconsensusZ has unit variance.
+// On fresh null genomes (not those that fitted the model) both half-normal
+// components are close to |N(0, 1)| (mean √(2/π) ≈ 0.798, SD √(1−2/π) ≈ 0.603),
+// their correlation is close to the model's r, and DsiGconsensusZ is
+// non-negative with SD close to √(1−2/π).
 func TestDsiGconsensusNullCalibrated(t *testing.T) {
 	color.Output = io.Discard
 	raw := smallNullRaw()
+	wantMean := math.Sqrt(2 / math.Pi)
+	wantSD := math.Sqrt(1 - 2/math.Pi)
 	for _, mode := range []struct{ mode, ref string }{{"2p2b", "high"}, {"2b", "none"}, {"hphb", ""}} {
 		cfg := utils.AnalysisConfig{WindowSize: 2_000_000, Population: "F2", HighBulkSize: 20, LowBulkSize: 20, RefParent: mode.ref,
 			NullReps: 60, BrmAlpha: 0.01}
@@ -133,8 +136,14 @@ func TestDsiGconsensusNullCalibrated(t *testing.T) {
 			for i := range sm {
 				mom := m.Moments[sm[i].CHROM]
 				mean, sd := mom.at(sm[i].POS)
-				nzd, nzg, cons := m.scores(spec, &sm[i], mean, sd)
-				s1, s2, c = append(s1, m.CDF1.score(nzd*nzd)), append(s2, nzg), append(c, cons)
+				nzd, _, cons := m.scores(spec, &sm[i], mean, sd)
+				if cons < 0 {
+					t.Errorf("%s: negative DsiGconsensusZ %v", mode.mode, cons)
+				}
+				v2 := standardise(spec.g(&sm[i]), mean, sd)
+				s1 = append(s1, m.CDF1.scoreHalfNormal(nzd*nzd))
+				s2 = append(s2, m.CDF2.scoreHalfNormal(v2))
+				c = append(c, cons)
 			}
 			return nil
 		})
@@ -153,15 +162,15 @@ func TestDsiGconsensusNullCalibrated(t *testing.T) {
 		// Null genomes are a few linked blocks each, so 40 of them pin the
 		// moments only roughly.
 		for name, x := range map[string][]float64{"ΔSI component": s1, "G component": s2} {
-			if mean, sd := mv(x); math.Abs(mean) > 0.25 || math.Abs(sd-1) > 0.25 {
-				t.Errorf("%s %s: fresh null mean %.3f SD %.3f", mode.mode, name, mean, sd)
+			if mean, sd := mv(x); math.Abs(mean-wantMean) > 0.25 || math.Abs(sd-wantSD) > 0.25 {
+				t.Errorf("%s %s: fresh null mean %.3f (want ~%.3f) SD %.3f (want ~%.3f)", mode.mode, name, mean, wantMean, sd, wantSD)
 			}
 		}
 		if r := pearson(s1, s2); math.Abs(r-m.R) > 0.15 || !(m.R > 0 && m.R < 1) {
 			t.Errorf("%s: model r = %.3f, fresh null r = %.3f", mode.mode, m.R, r)
 		}
-		if _, sd := mv(c); math.Abs(sd-1) > 0.25 {
-			t.Errorf("%s: DsiGconsensusZ null SD %.3f", mode.mode, sd)
+		if _, sd := mv(c); math.Abs(sd-wantSD) > 0.25 {
+			t.Errorf("%s: DsiGconsensusZ null SD %.3f (want ~%.3f)", mode.mode, sd, wantSD)
 		}
 		if !(th.Consensus.P99 > th.Consensus.P95 && th.Consensus.P95 > 1 && th.Consensus.P99 < 10) {
 			t.Errorf("%s: DsiGconsensusZ thresholds p95 %v p99 %v", mode.mode, th.Consensus.P95, th.Consensus.P99)
@@ -305,7 +314,79 @@ func TestApplyDsiGConsensus(t *testing.T) {
 	if want := std.score((5.0 - 3) / 2); sm[0].NZGstat != want {
 		t.Fatalf("NZGstat %v, want %v (G standardised with the interpolated moments)", sm[0].NZGstat, want)
 	}
-	if want := (std.score(sm[0].NZDeltaSI*sm[0].NZDeltaSI) + sm[0].NZGstat) / math.Sqrt(3); math.Abs(sm[0].DsiGconsensusZ-want) > 1e-12 {
-		t.Fatalf("DsiGconsensusZ %v, want (s1 + s2)/√(2 + 2r) = %v", sm[0].DsiGconsensusZ, want)
+	if want := (std.scoreHalfNormal(sm[0].NZDeltaSI*sm[0].NZDeltaSI) + std.scoreHalfNormal((5.0-3)/2)) / math.Sqrt(3); math.Abs(sm[0].DsiGconsensusZ-want) > 1e-12 {
+		t.Fatalf("DsiGconsensusZ %v, want (s1+ + s2+)/√(2 + 2r) = %v", sm[0].DsiGconsensusZ, want)
+	}
+}
+
+// scoreHalfNormal maps Z² (Z ~ N(0,1)) onto |Z| with no downward V-cusp at 0,
+// stays continuous across the 99th-percentile tail knot, and increases in the
+// upper tail.
+func TestScoreHalfNormalNoZeroCrossingCusp(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	x := make([]float64, 200_000)
+	for i := range x {
+		z := rng.NormFloat64()
+		x[i] = z * z
+	}
+	fit := fitNullCDF(x)
+	if got := fit.scoreHalfNormal(0); got < 0 || got > 0.02 {
+		t.Fatalf("scoreHalfNormal(0) = %v, want ~0 (no negative cusp)", got)
+	}
+	for _, z := range []float64{0.01, 0.1, 0.5, 1.0, 2.0, 2.5} {
+		got := fit.scoreHalfNormal(z * z)
+		if math.Abs(got-z) > 0.03 {
+			t.Errorf("scoreHalfNormal(%.2f²) = %.4f, want ~%.2f", z, got, z)
+		}
+	}
+	// Smooth slope near 0: crossing from z=0.01 to z=0 changes by ~0.01, not ~3.5.
+	if jump := math.Abs(fit.scoreHalfNormal(0.01*0.01) - fit.scoreHalfNormal(0)); jump > 0.05 {
+		t.Fatalf("steep jump near zero crossing: %.4f", jump)
+	}
+	last := fit.Knots[cdfKnots-1]
+	if a, b := fit.scoreHalfNormal(last), fit.scoreHalfNormal(last+1e-9); math.Abs(a-b) > 1e-6 {
+		t.Fatalf("half-normal tail not continuous at knot: %v vs %v", a, b)
+	}
+	if !(fit.scoreHalfNormal(last+1) > fit.scoreHalfNormal(last) && fit.scoreHalfNormal(last+10) > fit.scoreHalfNormal(last+1)) {
+		t.Fatalf("half-normal tail not increasing")
+	}
+}
+
+// smoothMomentsByChrom removes knot-to-knot Monte Carlo jitter along each
+// chromosome without bleeding across chromosome boundaries.
+func TestSmoothMomentsByChrom(t *testing.T) {
+	const nPerChr = 40
+	chrom := make([]string, 2*nPerChr)
+	pos := make([]int64, 2*nPerChr)
+	mean := make([]float64, 2*nPerChr)
+	sd := make([]float64, 2*nPerChr)
+	for i := range nPerChr {
+		// chr1 oscillates around 5 ± 0.8 (high knot-to-knot noise)
+		chrom[i] = "chr1"
+		pos[i] = int64((i + 1) * 100_000)
+		sign := 1.0
+		if i%2 == 1 {
+			sign = -1.0
+		}
+		mean[i] = 5.0 + 0.8*sign
+		sd[i] = 2.0 + 0.4*sign
+		// chr2 sits flat at 50 / 20 to confirm no cross-chromosome bleeding
+		chrom[nPerChr+i] = "chr2"
+		pos[nPerChr+i] = int64((i + 1) * 100_000)
+		mean[nPerChr+i] = 50.0
+		sd[nPerChr+i] = 20.0
+	}
+	smoothMomentsByChrom(chrom, pos, mean, sd, 1_000_000)
+	// Interior of chr1 should be tightly smoothed near 5.0 / 2.0.
+	for i := 5; i < nPerChr-5; i++ {
+		if math.Abs(mean[i]-5.0) > 0.05 || math.Abs(sd[i]-2.0) > 0.05 {
+			t.Fatalf("chr1 knot %d not smoothed: mean=%.3f sd=%.3f", i, mean[i], sd[i])
+		}
+	}
+	// chr2 must stay exactly at 50 / 20 (zero cross-chromosome leakage).
+	for i := nPerChr; i < 2*nPerChr; i++ {
+		if math.Abs(mean[i]-50.0) > 1e-9 || math.Abs(sd[i]-20.0) > 1e-9 {
+			t.Fatalf("chr2 knot %d leaked across boundary: mean=%.3f sd=%.3f", i, mean[i], sd[i])
+		}
 	}
 }

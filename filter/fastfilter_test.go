@@ -2,6 +2,7 @@ package filter_test
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/biogo/hts/bgzf"
 	"github.com/biogo/hts/bgzf/index"
 	"github.com/biogo/hts/tabix"
+	"github.com/fatih/color"
 	"github.com/gmaffy/GoBSAseq/filter"
 	"github.com/gmaffy/GoBSAseq/stats"
 	"github.com/gmaffy/GoBSAseq/utils"
@@ -545,5 +547,162 @@ func TestMalformedADRejectsBulk(t *testing.T) {
 	vcf := header("high", "low") + rec("chr1", 100, "A", "C,G", "60", "PASS", ".", "GT:AD:DP", "0/1:10,10:20", "0/1:10,10,0:20")
 	if out := run(t, vcf, bulksCfg(), gatk(), "2b", []int{0, 1}); len(out.sites) != 0 {
 		t.Fatalf("malformed AD accepted: %+v", out.sites)
+	}
+}
+
+// GATK GenotypeGVCFs cohort VCFs emit ./. (or single-dot .) with non-zero AD
+// (e.g. ./.:61,0:61:0) at uncalled/spanning-deletion sites. Neither bulks nor
+// parents may treat these no-calls as confident homozygous calls.
+func TestMissingGTWithPopulatedADRejected(t *testing.T) {
+	bulkCases := []struct {
+		name, hb, lb string
+	}{
+		{"bulk ./. with AD", "./.:61,0:61:0", "1/1:0,65:65:99"},
+		{"bulk .|. with AD", ".|.:61,0:61:0", "1/1:0,65:65:99"},
+		{"bulk partial ./1 with AD", "./1:20,20:40:0", "0/1:20,20:40:99"},
+		{"bulk single-dot . with AD", ".:61,0:61:0", "1/1:0,65:65:99"},
+	}
+	for _, tc := range bulkCases {
+		vcf := header("high", "low") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ", tc.hb, tc.lb)
+		if out := run(t, vcf, bulksCfg(), gatk(), "2b", []int{0, 1}); len(out.sites) != 0 {
+			t.Errorf("%s: leaked through 2b filter: %+v", tc.name, out.sites)
+		}
+	}
+
+	parentCases := []struct {
+		name, hp, lp string
+	}{
+		{"parent ./. with AD", "./.:10,0:10:0", "1/1:0,15:15:45"},
+		{"parent partial ./0 with AD", "./0:10,0:10:0", "1/1:0,15:15:45"},
+		{"parent single-dot . with AD", ".:10,0:10:0", "1/1:0,15:15:45"},
+	}
+	for _, tc := range parentCases {
+		vcf := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+			tc.hp, tc.lp, "0/1:30,30:60:99", "0/1:30,30:60:99")
+		if out := run(t, vcf, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+			t.Errorf("%s: leaked through 2p2b filter: %+v", tc.name, out.sites)
+		}
+	}
+}
+
+// A parent called heterozygous (0/1) must not pass as homozygous even when its
+// read counts happen to meet parentAllelePurity (>=85%), and a parent whose
+// called GT contradicts its AD must also be rejected.
+func TestParentGTMustAgreeWithHomozygousAD(t *testing.T) {
+	cases := []struct {
+		name, hp, lp string
+	}{
+		{"het 0/1 parent with 90% REF reads", "0/1:18,2:20:30", "1/1:0,20:20:60"},
+		{"het 0|1 parent with 95% ALT reads", "0|1:1,19:20:30", "0/0:20,0:20:60"},
+		{"GT 0/0 contradicting AD 0,20", "0/0:0,20:20:60", "1/1:0,20:20:60"},
+		{"GT 0/2 other-ALT with 90% REF reads", "0/2:18,0,2:20:30", "1/1:0,20,0:20:60"},
+	}
+	for _, tc := range cases {
+		alt := "T"
+		if strings.Contains(tc.hp, "0/2") {
+			alt = "T,G"
+		}
+		hb, lb := "0/1:20,20:40:99", "0/1:20,20:40:99"
+		if alt == "T,G" {
+			hb, lb = "0/1:20,20,0:40:99", "0/1:20,20,0:40:99"
+		}
+		vcf := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", alt, "60", "PASS", ".", "GT:AD:DP:GQ",
+			tc.hp, tc.lp, hb, lb)
+		if out := run(t, vcf, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+			t.Errorf("%s: wrongly accepted: %+v", tc.name, out.sites)
+		}
+	}
+}
+
+// VCFs that omit GT from FORMAT altogether (AD:DP only) remain supported.
+func TestFormatWithoutGTStillPasses(t *testing.T) {
+	vcf := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "AD:DP",
+		"20,0:20", "0,20:20", "25,15:40", "15,25:40")
+	out := run(t, vcf, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3})
+	if len(out.sites) != 1 || out.sites[0].HighIsAlt {
+		t.Fatalf("GT-less VCF failed: %+v", out.sites)
+	}
+}
+
+func captureFilterOutput(t *testing.T, vcf string, cfg utils.AnalysisConfig, mode string, keep []int) string {
+	t.Helper()
+	var buf bytes.Buffer
+	old := color.Output
+	color.Output = &buf
+	defer func() { color.Output = old }()
+	run(t, vcf, cfg, gatk(), mode, keep)
+	return buf.String()
+}
+
+// Near-identical parents in 2p2b (same homozygous allele at >=50% of bulk
+// segregating sites) must trigger a clear warning.
+func TestParentSanityWarningsIdenticalParents(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(header("MO975", "MO1034", "DG", "LG"))
+	for i := 1; i <= 150; i++ {
+		if i <= 145 {
+			// Both parents 1/1 while bulks segregate 50/50.
+			b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+				"1/1:0,20:20:60", "1/1:0,20:20:60", "0/1:30,30:60:99", "0/1:30,30:60:99"))
+		} else {
+			b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+				"0/0:20,0:20:60", "1/1:0,20:20:60", "0/1:30,30:60:99", "0/1:30,30:60:99"))
+		}
+	}
+	cfg := parentsCfg()
+	cfg.HighParentName, cfg.LowParentName = "MO975", "MO1034"
+	out := captureFilterOutput(t, b.String(), cfg, "2p2b", []int{0, 1, 2, 3})
+	if !strings.Contains(out, "WARNING: Parents MO975 and MO1034 carry the SAME homozygous allele") {
+		t.Fatalf("expected identical-parents warning, got:\n%s", out)
+	}
+}
+
+// A parent carrying the opposite homozygous allele at >=2% of pure-homozygous
+// bulk sites must trigger a Mendelian incompatibility warning.
+func TestParentSanityWarningsMendelianIncompatibility(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(header("WRONG_P", "DG", "LG"))
+	for i := 1; i <= 150; i++ {
+		if i <= 10 {
+			// Both bulks pure REF (0/0), parent homozygous ALT (1/1) -> violation.
+			b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+				"1/1:0,20:20:60", "0/0:50,0:50:99", "0/0:50,0:50:99"))
+		} else {
+			b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+				"0/0:20,0:20:60", "0/0:50,0:50:99", "0/0:50,0:50:99"))
+		}
+	}
+	cfg := utils.AnalysisConfig{
+		LowParentIdx: 0, HighBulkIdx: 1, LowBulkIdx: 2,
+		LowParentName: "WRONG_P", LowParentDepth: 1, HighBulkDepth: 1, LowBulkDepth: 1,
+		HighBulkSize: 20, LowBulkSize: 20, Population: "F2", MinPooledMAF: -1,
+	}
+	out := captureFilterOutput(t, b.String(), cfg, "lp2b", []int{0, 1, 2})
+	if !strings.Contains(out, "WARNING: Low parent WRONG_P is homozygous for the OPPOSITE allele") {
+		t.Fatalf("expected Mendelian incompatibility warning, got:\n%s", out)
+	}
+}
+
+// A valid cross (opposite parents at segregating sites, compatible at pure
+// bulk sites) must print Parent QC stats without triggering any WARNING.
+func TestParentSanityNoFalseWarningOnValidCross(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(header("P1", "P2", "HB", "LB"))
+	for i := 1; i <= 120; i++ {
+		b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+			"0/0:20,0:20:60", "1/1:0,20:20:60", "0/1:30,30:60:99", "0/1:30,30:60:99"))
+	}
+	for i := 121; i <= 240; i++ {
+		b.WriteString(rec("chr1", i*100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+			"0/0:20,0:20:60", "0/0:20,0:20:60", "0/0:50,0:50:99", "0/0:50,0:50:99"))
+	}
+	cfg := parentsCfg()
+	cfg.HighParentName, cfg.LowParentName = "P1", "P2"
+	out := captureFilterOutput(t, b.String(), cfg, "2p2b", []int{0, 1, 2, 3})
+	if !strings.Contains(out, "Parent QC (P1 vs P2): IBS at segregating bulk sites = 0.00%") {
+		t.Fatalf("expected Parent QC line, got:\n%s", out)
+	}
+	if strings.Contains(out, "WARNING:") {
+		t.Fatalf("unexpected WARNING on valid cross:\n%s", out)
 	}
 }

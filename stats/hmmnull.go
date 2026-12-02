@@ -168,7 +168,7 @@ func genomeNullThresholds(cfg utils.AnalysisConfig, bsaType string, raw []BSAsta
 	// DsiGconsensusZ's null model, from its own genomes (no HMM needed).
 	mReps := consensusMomentReps(reps)
 	color.Cyan("DsiGconsensusZ null model: %d simulated no-QTL genomes\n", mReps)
-	fit := newConsensusFitter(spec, mReps)
+	fit := newConsensusFitter(spec, mReps, sc.bw)
 	bar := progressbar.Default(int64(mReps), "Null model")
 	if err := pool.run(mReps, nullSeed+1, false, func(_ int, sm []SmoothedStats, _ float64) error {
 		_ = bar.Add(1)

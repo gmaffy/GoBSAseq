@@ -240,6 +240,7 @@ const (
 	dropMalformed
 	dropFilterField
 	dropGATK
+	dropMissingGT
 	dropNoAD
 	dropMinDepth
 	dropMaxDepth
@@ -256,6 +257,7 @@ var dropNames = [nDrops]string{
 	dropMalformed:    "malformed record or missing sample column",
 	dropFilterField:  "FILTER not PASS/.",
 	dropGATK:         "GATK hard filter (QUAL/QD/FS/SOR/MQ/rank-sums)",
+	dropMissingGT:    "missing or partial genotype (./.) in parent or bulk",
 	dropNoAD:         "bulk without usable allele depths (AD or RO/AO)",
 	dropMinDepth:     "below minimum depth (-p/-b)",
 	dropMaxDepth:     "above maximum depth cap",
@@ -267,10 +269,15 @@ var dropNames = [nDrops]string{
 	dropNonParent:    "bulk lacks the non-parent allele (--require-nonparent-allele)",
 }
 
-// bulkCheck: allele depths present, informative depth (REF + target ALT, the
-// reads the SNP-index uses) within bounds, and little support for other ALTs.
-// No GQ gate: in a pool, GQ tracks allele frequency and would bias the SNP-index.
+// bulkCheck: called genotype (rejecting GATK cohort ./. no-calls even when AD
+// is populated), allele depths present, informative depth (REF + target ALT,
+// the reads the SNP-index uses) within bounds, and little support for other
+// ALTs. No GQ gate: in a pool, GQ tracks allele frequency and would bias the
+// SNP-index.
 func bulkCheck(s *SampleAD, minDepth, maxDepth int) drop {
+	if s.GTMissing > 0 {
+		return dropMissingGT
+	}
 	switch d := s.Ref + s.Alt; {
 	case !s.HasAD:
 		return dropNoAD
@@ -284,11 +291,15 @@ func bulkCheck(s *SampleAD, minDepth, maxDepth int) drop {
 	return dropNone
 }
 
-// parentCheck: depth (allele depth, or DP when AD is absent) within bounds, GQ
+// parentCheck: called genotype (rejecting ./. no-calls even when AD is
+// populated), depth (allele depth, or DP when AD is absent) within bounds, GQ
 // above the floor when present (a parent is a real genotype), and — for a lone
 // parent, whose reads are not otherwise cross-checked — little other-ALT
 // support. Returns the parent's homozygous allele (0 = REF, 1 = target ALT).
 func parentCheck(s *SampleAD, minDepth, maxDepth, minGQ int, lone bool) (int, drop) {
+	if s.GTMissing > 0 {
+		return 0, dropMissingGT
+	}
 	d := s.AlleleDepth()
 	if !s.HasAD {
 		d = max(s.DP, 0)
@@ -310,39 +321,102 @@ func parentCheck(s *SampleAD, minDepth, maxDepth, minGQ int, lone bool) (int, dr
 }
 
 // parentAllele returns the allele a parent is homozygous for (0 = REF,
-// 1 = target ALT) and whether the call is confident. With allele depths, the
-// TARGET allele's own share must reach parentAllelePurity (reads on other ALTs
-// count against both). A parent with AD present but zero informative reads is
-// not confident. Without AD, a homozygous REF or target-ALT genotype is used.
+// 1 = target ALT) and whether the call is confident. When GT is present it
+// must be called and homozygous for REF or target ALT (rejecting ./. no-calls,
+// other-ALT calls, and heterozygous 0/1 parents even when read counts are
+// skewed). When allele depths are present, the TARGET allele's own share must
+// reach parentAllelePurity (reads on other ALTs count against both), zero
+// informative reads is not confident, and the read-supported allele must match
+// GT when GT is present. Without AD, a homozygous REF or target-ALT genotype
+// is used.
 func parentAllele(s *SampleAD) (int, bool) {
+	if s.GTMissing > 0 || s.GTOther > 0 {
+		return 0, false
+	}
+	hasGT := s.GTRef > 0 || s.GTAlt > 0
+	gtAllele := -1
+	if hasGT {
+		switch {
+		case s.GTRef > 0 && s.GTAlt == 0:
+			gtAllele = 0
+		case s.GTAlt > 0 && s.GTRef == 0:
+			gtAllele = 1
+		default:
+			return 0, false
+		}
+	}
 	if s.HasAD {
 		total := s.AlleleDepth()
 		if total == 0 {
 			return 0, false
 		}
 		ref, alt := float64(s.Ref)/float64(total), float64(s.Alt)/float64(total)
+		adAllele := -1
 		switch {
 		case ref >= parentAllelePurity || (s.Alt+s.Other <= 1 && s.Ref > s.Alt+s.Other):
-			return 0, true
+			adAllele = 0
 		case alt >= parentAllelePurity || (s.Ref+s.Other <= 1 && s.Alt > s.Ref+s.Other):
-			return 1, true
+			adAllele = 1
+		default:
+			return 0, false
 		}
-		return 0, false
+		if hasGT && gtAllele != adAllele {
+			return 0, false
+		}
+		return adAllele, true
 	}
-	if s.GTMissing > 0 || s.GTOther > 0 {
-		return 0, false
-	}
-	switch {
-	case s.GTRef > 0 && s.GTAlt == 0:
-		return 0, true
-	case s.GTAlt > 0 && s.GTRef == 0:
-		return 1, true
+	if hasGT {
+		return gtAllele, true
 	}
 	return 0, false
 }
 
+// parentDiag accumulates parental sanity-check counters during filtering
+// (zero extra VCF passes). Used to detect identical/swapped parents and
+// parent-bulk Mendelian incompatibilities.
+type parentDiag struct {
+	// Two-parent IBS at sites actively segregating in both bulks (pooled MAF >= floor)
+	segHomSame int
+	segHomDiff int
+	// Two-parent IBS at sites where at least one kept sample is non-REF (excludes cohort-only 0/0)
+	polyHomSame int
+	polyHomDiff int
+	// Parent-bulk Mendelian check at sites where both bulks are pure homozygous for the same allele
+	hpMendTested, hpMendViol int
+	lpMendTested, lpMendViol int
+}
+
+func (d *parentDiag) add(o parentDiag) {
+	d.segHomSame += o.segHomSame
+	d.segHomDiff += o.segHomDiff
+	d.polyHomSame += o.polyHomSame
+	d.polyHomDiff += o.polyHomDiff
+	d.hpMendTested += o.hpMendTested
+	d.hpMendViol += o.hpMendViol
+	d.lpMendTested += o.lpMendTested
+	d.lpMendViol += o.lpMendViol
+}
+
+const (
+	// bulkPureAF defines "pure homozygous" in both bulks for the Mendelian
+	// incompatibility test: AF <= 0.02 (pure REF) or AF >= 0.98 (pure ALT).
+	bulkPureAF = 0.02
+	// segSameWarnFrac warns in two-parent two-bulk mode when both parents carry
+	// the same allele at >= 50% of sites actively segregating in the bulks.
+	segSameWarnFrac = 0.50
+	// polySameWarnFrac warns in two-parent one-bulk modes when both parents
+	// carry the same allele at >= 95% of polymorphic sites.
+	polySameWarnFrac = 0.95
+	// mendViolWarnFrac warns when a parent is homozygous for the opposite allele
+	// at >= 2% of sites where both bulks are pure homozygous for the same allele.
+	mendViolWarnFrac = 0.02
+	// minDiagSites avoids spurious warnings on tiny toy/test VCFs.
+	minDiagSites = 100
+)
+
 // bsaCheck applies the mode-specific BSA-seq filter to one biallelic view and
 // returns the polarity (is the high-parent allele the ALT?) or a drop reason.
+// It also updates diag with parental IBS and Mendelian-compatibility counters.
 //
 //   - Bulks: bulkCheck.
 //   - Two-parent modes: both parents pass parentCheck and differ.
@@ -355,7 +429,7 @@ func parentAllele(s *SampleAD) (int, bool) {
 //     must show the allele the parent does NOT carry at least minNonParentReads
 //     times. Off by default: it removes non-segregating sites but also true QTL
 //     markers where the bulk is fixed for the parent's allele.
-func (f *Filterer) bsaCheck(sa []SampleAD) (highIsAlt bool, why drop) {
+func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, why drop) {
 	c := &f.cfg
 	if f.r.hb >= 0 {
 		if why = bulkCheck(&sa[f.r.hb], c.HighBulkDepth, c.HighBulkMaxDepth); why != dropNone {
@@ -381,6 +455,65 @@ func (f *Filterer) bsaCheck(sa []SampleAD) (highIsAlt bool, why drop) {
 			return
 		}
 	}
+
+	// Compute bulk segregation / homozygosity once for both diagnostics and the
+	// pooled-MAF gate below.
+	var poolAF float64
+	if twoBulks {
+		h, l := &sa[f.r.hb], &sa[f.r.lb]
+		hTot, lTot := float64(h.Ref+h.Alt), float64(l.Ref+l.Alt)
+		poolAF = float64(h.Alt+l.Alt) / (hTot + lTot)
+		if diag != nil && (ha >= 0 || la >= 0) {
+			hAF, lAF := float64(h.Alt)/hTot, float64(l.Alt)/lTot
+			bothPureRef := hAF <= bulkPureAF && lAF <= bulkPureAF
+			bothPureAlt := hAF >= 1-bulkPureAF && lAF >= 1-bulkPureAF
+			if bothPureRef || bothPureAlt {
+				if ha >= 0 {
+					diag.hpMendTested++
+					if (bothPureRef && ha == 1) || (bothPureAlt && ha == 0) {
+						diag.hpMendViol++
+					}
+				}
+				if la >= 0 {
+					diag.lpMendTested++
+					if (bothPureRef && la == 1) || (bothPureAlt && la == 0) {
+						diag.lpMendViol++
+					}
+				}
+			}
+		}
+	}
+	if diag != nil && twoParents {
+		// Exclude cohort-only all-REF sites (0/0 in every kept sample).
+		anyAlt := ha == 1 || la == 1
+		if !anyAlt && f.r.hb >= 0 && sa[f.r.hb].Alt > 0 {
+			anyAlt = true
+		}
+		if !anyAlt && f.r.lb >= 0 && sa[f.r.lb].Alt > 0 {
+			anyAlt = true
+		}
+		if anyAlt {
+			if ha == la {
+				diag.polyHomSame++
+			} else {
+				diag.polyHomDiff++
+			}
+		}
+		if twoBulks {
+			mafFloor := f.minPooledMAF
+			if mafFloor <= 0 {
+				mafFloor = 0.2
+			}
+			if poolAF >= mafFloor && poolAF <= 1-mafFloor {
+				if ha == la {
+					diag.segHomSame++
+				} else {
+					diag.segHomDiff++
+				}
+			}
+		}
+	}
+
 	if twoParents && ha == la {
 		return false, dropParentsSame
 	}
@@ -394,9 +527,7 @@ func (f *Filterer) bsaCheck(sa []SampleAD) (highIsAlt bool, why drop) {
 	}
 
 	if twoBulks && !twoParents && f.minPooledMAF > 0 {
-		h, l := &sa[f.r.hb], &sa[f.r.lb]
-		af := float64(h.Alt+l.Alt) / float64(h.Ref+h.Alt+l.Ref+l.Alt)
-		if af < f.minPooledMAF || af > 1-f.minPooledMAF {
+		if poolAF < f.minPooledMAF || poolAF > 1-f.minPooledMAF {
 			return false, dropSegregation
 		}
 	}
@@ -429,6 +560,7 @@ type batchResult struct {
 	sites    []Site
 	entering int // biallelic records entering the filter (after splitting)
 	drops    [nDrops]int
+	diag     parentDiag
 	nLines   int
 }
 
@@ -572,7 +704,7 @@ func (f *Filterer) processLine(line []byte, ws *workerState, res *batchResult) {
 		for p := range views {
 			views[p] = biallelicView(&ws.raw[p], altPos+1)
 		}
-		highIsAlt, why := f.bsaCheck(views)
+		highIsAlt, why := f.bsaCheck(views, &res.diag)
 		if why != dropNone {
 			res.drops[why]++
 			continue
@@ -901,6 +1033,7 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 		entries  []indexEntry
 		entering int
 		drops    [nDrops]int
+		diag     parentDiag
 		pending  = map[int]*batchResult{}
 		next     = 0
 		writeErr error
@@ -911,6 +1044,7 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 		for i, n := range res.drops {
 			drops[i] += n
 		}
+		diag.add(res.diag)
 		off := 0
 		for _, r := range res.recs {
 			rec := res.pass[off : off+r.n]
@@ -962,5 +1096,78 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 			color.Blue("  %10d  %s", n, dropNames[i])
 		}
 	}
+	f.reportParentDiagnostics(diag)
 	return sites, entering, len(sites), nil
+}
+
+// parentWarnings inspects diag and returns human-readable diagnostic notes
+// (info lines) and warning messages for swapped, near-identical, or
+// Mendelian-incompatible parent samples.
+func (f *Filterer) parentWarnings(d parentDiag) (notes []string, warns []string) {
+	hpName := f.cfg.HighParentName
+	if hpName == "" && f.r.hp >= 0 && f.cfg.HighParentIdx < len(f.h.Samples) {
+		hpName = f.h.Samples[f.cfg.HighParentIdx]
+	}
+	lpName := f.cfg.LowParentName
+	if lpName == "" && f.r.lp >= 0 && f.cfg.LowParentIdx < len(f.h.Samples) {
+		lpName = f.h.Samples[f.cfg.LowParentIdx]
+	}
+
+	twoParents := f.r.hp >= 0 && f.r.lp >= 0
+	if twoParents {
+		segTot := d.segHomSame + d.segHomDiff
+		polyTot := d.polyHomSame + d.polyHomDiff
+		if segTot > 0 {
+			pct := 100 * float64(d.segHomSame) / float64(segTot)
+			notes = append(notes, fmt.Sprintf("Parent QC (%s vs %s): IBS at segregating bulk sites = %.2f%% (%d same, %d opposite)",
+				hpName, lpName, pct, d.segHomSame, d.segHomDiff))
+			if segTot >= minDiagSites && float64(d.segHomSame)/float64(segTot) >= segSameWarnFrac {
+				warns = append(warns, fmt.Sprintf(
+					"WARNING: Parents %s and %s carry the SAME homozygous allele at %.1f%% (%d/%d) of sites segregating in the bulks! "+
+						"One parent may be mislabeled, duplicated, or from the same genetic background as the other parent. "+
+						"Two-parent filtering is discarding real segregating markers — verify parent sample identity, "+
+						"or re-run with one verified parent (hp2b/lp2b) or bulks only (2b).",
+					hpName, lpName, pct, d.segHomSame, segTot))
+			}
+		} else if polyTot > 0 {
+			pct := 100 * float64(d.polyHomSame) / float64(polyTot)
+			notes = append(notes, fmt.Sprintf("Parent QC (%s vs %s): IBS at polymorphic sites = %.2f%% (%d same, %d opposite)",
+				hpName, lpName, pct, d.polyHomSame, d.polyHomDiff))
+			if polyTot >= minDiagSites && float64(d.polyHomSame)/float64(polyTot) >= polySameWarnFrac {
+				warns = append(warns, fmt.Sprintf(
+					"WARNING: Parents %s and %s carry the SAME homozygous allele at %.1f%% (%d/%d) of polymorphic sites! "+
+						"They appear genetically near-identical or duplicated — verify parent sample identity, "+
+						"or re-run with one parent or bulks only (2b).",
+					hpName, lpName, pct, d.polyHomSame, polyTot))
+			}
+		}
+	}
+
+	checkMend := func(role, name string, viol, tested int) {
+		if tested == 0 {
+			return
+		}
+		rate := float64(viol) / float64(tested)
+		notes = append(notes, fmt.Sprintf("Parent QC (%s %s vs bulks): Mendelian incompatibility = %.2f%% (%d/%d pure-bulk sites)",
+			role, name, 100*rate, viol, tested))
+		if tested >= minDiagSites && rate >= mendViolWarnFrac {
+			warns = append(warns, fmt.Sprintf(
+				"WARNING: %s parent %s is homozygous for the OPPOSITE allele at %.2f%% (%d/%d) of sites where both bulks are pure homozygous for the same allele. "+
+					"A true parent of this cross should not show widespread Mendelian incompatibilities — verify that %s is a parent of these bulks.",
+				role, name, 100*rate, viol, tested, name))
+		}
+	}
+	checkMend("High", hpName, d.hpMendViol, d.hpMendTested)
+	checkMend("Low", lpName, d.lpMendViol, d.lpMendTested)
+	return notes, warns
+}
+
+func (f *Filterer) reportParentDiagnostics(d parentDiag) {
+	notes, warns := f.parentWarnings(d)
+	for _, n := range notes {
+		color.Cyan("%s", n)
+	}
+	for _, w := range warns {
+		color.Red("%s", w)
+	}
 }

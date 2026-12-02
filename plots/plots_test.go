@@ -130,6 +130,9 @@ func TestGeneratePlotsPages(t *testing.T) {
 		if name == "individual_plots" && !strings.Contains(h, `"name":"p99 valley"`) {
 			t.Errorf("%s: no lower-tail line", name)
 		}
+		if name == "dsigconsensusz" && !strings.Contains(h, `"min":0`) {
+			t.Errorf("%s: want y-axis clamped at 0 (bidirectional=false)", name)
+		}
 		if regexp.MustCompile(`=== \\"`).MatchString(h) {
 			t.Errorf("%s: escaped double quotes in JavaScript", name)
 		}

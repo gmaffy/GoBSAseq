@@ -189,3 +189,151 @@ func TestExtremeQuantile(t *testing.T) {
 		}
 	}
 }
+
+// Discordant adjacent bins (e.g. paralogous/mis-polarized 0/200 right next to
+// 200/200, as seen on Cmo_Chr03) must not underflow forward/backward to zero
+// and inflate HMMLOD to 300 or 600 across the chromosome.
+func TestHMMNoUnderflowOnDiscordantBins(t *testing.T) {
+	m, err := newPoolModel("F2", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := newTwoBulkLOD(&m, &m)
+
+	// 20 tightly linked bins (0.05 cM apart): both bulks have identical counts,
+	// with a sharp 0/200 → 200/200 → 0/200 spike in the middle.
+	n := 20
+	dM := make([]float64, n)
+	h := make([]int, n)
+	d := make([]int, n)
+	for i := range n {
+		if i > 0 {
+			dM[i] = 5e-4
+		}
+		h[i], d[i] = 50, 100
+	}
+	h[8], d[8] = 0, 200
+	h[9], d[9] = 200, 200
+	h[10], d[10] = 0, 200
+
+	LH := m.chromLikelihoods(hmmBulkData{h: h, d: d}, markerBins(n), dM)
+	LL := m.chromLikelihoods(hmmBulkData{h: h, d: d}, markerBins(n), dM)
+
+	for i := range n {
+		if !hasPositive(LH[i]) || !hasPositive(LL[i]) {
+			t.Fatalf("bin %d collapsed to all-zero likelihood", i)
+		}
+		lod := two.lod(LH[i], LL[i])
+		if lod > 5.0 || math.IsNaN(lod) || math.IsInf(lod, 0) {
+			t.Fatalf("bin %d: identical bulks produced spurious LOD = %.3f", i, lod)
+		}
+	}
+}
+
+// A sustained block jump (10 bins at 1.00 followed immediately by 10 bins at
+// 0.00) must recover cleanly without underflow, give low LOD when both bulks
+// jump together, and preserve strong finite LOD (<= theoretical max 24.08 for
+// U=40) when the two bulks truly diverge.
+func TestHMMSustainedJumpAndFiniteQTL(t *testing.T) {
+	m, err := newPoolModel("F2", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := newTwoBulkLOD(&m, &m)
+
+	n := 20
+	dM := make([]float64, n)
+	hHigh := make([]int, n)
+	hLow := make([]int, n)
+	d := make([]int, n)
+	for i := range n {
+		if i > 0 {
+			dM[i] = 5e-4
+		}
+		d[i] = 100
+		if i < 10 {
+			hHigh[i], hLow[i] = 100, 100
+		} else {
+			hHigh[i], hLow[i] = 0, 0
+		}
+	}
+	// Identical bulks jumping together: no QTL anywhere.
+	LH := m.chromLikelihoods(hmmBulkData{h: hHigh, d: d}, markerBins(n), dM)
+	LL := m.chromLikelihoods(hmmBulkData{h: hLow, d: d}, markerBins(n), dM)
+	for i := range n {
+		if lod := two.lod(LH[i], LL[i]); lod > 5.0 {
+			t.Fatalf("shared jump bin %d: LOD = %.3f, want <= 5", i, lod)
+		}
+	}
+
+	// Opposite bulks in the second half (true QTL): finite strong LOD <= 24.5.
+	for i := 10; i < n; i++ {
+		hHigh[i], hLow[i] = 99, 1
+	}
+	LH2 := m.chromLikelihoods(hmmBulkData{h: hHigh, d: d}, markerBins(n), dM)
+	LL2 := m.chromLikelihoods(hmmBulkData{h: hLow, d: d}, markerBins(n), dM)
+	peak := two.lod(LH2[15], LL2[15])
+	if peak < 15.0 || peak > 25.0 {
+		t.Fatalf("true QTL peak LOD = %.3f, want in [15, 25]", peak)
+	}
+}
+
+// All-zero likelihood vectors must yield LOD 0, never 300 or 600.
+func TestHMMZeroLikelihoodReturnsZeroLOD(t *testing.T) {
+	m := f2Model(t)
+	two := newTwoBulkLOD(m, m)
+	zeros := make([]float32, m.U+1)
+	ones := make([]float32, m.U+1)
+	ones[m.U/2] = 1
+
+	if got := m.lodOneBulk(zeros); got != 0 {
+		t.Fatalf("lodOneBulk(zeros) = %v, want 0", got)
+	}
+	if got := two.lod(zeros, zeros); got != 0 {
+		t.Fatalf("two.lod(zeros, zeros) = %v, want 0", got)
+	}
+	if got := two.lod(zeros, ones); got != 0 {
+		t.Fatalf("two.lod(zeros, ones) = %v, want 0", got)
+	}
+	if got := two.lodUpper(zeros, ones); got != 0 {
+		t.Fatalf("two.lodUpper(zeros, ones) = %v, want 0", got)
+	}
+}
+
+// Robust forward/backward transitions preserve exact stationarity of prior and
+// remain exact adjoints of one another.
+func TestHMMTransitionStationarityAndAdjoint(t *testing.T) {
+	m, err := newPoolModel("F2", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tab stepTables
+	a, b := m.switchProbs(0.01)
+	m.tables(&tab, a, b)
+
+	S := m.U + 1
+	dstF := make([]float64, S)
+	m.forwardStep(dstF, m.prior, nil, &tab)
+	for j := range S {
+		if math.Abs(dstF[j]-m.prior[j]) > 1e-12 {
+			t.Fatalf("stationarity broken at j=%d: got %g, want %g", j, dstF[j], m.prior[j])
+		}
+	}
+
+	rng := rand.New(rand.NewSource(7))
+	x, y := make([]float64, S), make([]float64, S)
+	for j := range S {
+		x[j], y[j] = rng.Float64(), rng.Float64()
+	}
+	fx, by := make([]float64, S), make([]float64, S)
+	m.forwardStep(fx, x, nil, &tab)
+	m.backwardStep(by, y, nil, &tab)
+	lhs, rhs := 0.0, 0.0
+	for j := range S {
+		lhs += fx[j] * y[j]
+		rhs += x[j] * by[j]
+	}
+	if math.Abs(lhs-rhs) > 1e-12 {
+		t.Fatalf("forward/backward not adjoint: <Fx,y>=%.15g != <x,By>=%.15g", lhs, rhs)
+	}
+}

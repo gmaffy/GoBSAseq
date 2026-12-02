@@ -569,7 +569,7 @@ func createConsensusChart(chrom string, span [2]float64, pts [][2]float64, brmBl
 	)
 
 	line := charts.NewLine()
-	line.SetGlobalOptions(commonGlobalOpts(title, subtitle, "DsiGconsensusZ", chartWidth, chartHeight, t, true)...)
+	line.SetGlobalOptions(commonGlobalOpts(title, subtitle, "DsiGconsensusZ", chartWidth, chartHeight, t, false)...)
 	line.SetGlobalOptions(
 		charts.WithTooltipOpts(opts.Tooltip{
 			Show:        opts.Bool(true),

@@ -20,7 +20,7 @@ import (
 
 // nullCacheVersion changes whenever the null simulation or anything it
 // computes changes, so an older cache is never reused.
-const nullCacheVersion = 1
+const nullCacheVersion = 2
 
 type nullCacheFile struct {
 	Version int

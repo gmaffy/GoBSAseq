@@ -63,7 +63,18 @@ const (
 	hmmSeqError = 0.01   // per-read probability of reading the other allele
 	hmmMinProb  = 1e-6   // clamp for read probabilities
 	hmmTiny     = 1e-300 // floor for log of likelihood sums
-	hmmFGrid    = 41     // grid points for the shared frequency f (two-bulk)
+	// hmmEmisFloor floors per-bin scaled emissions so a single discordant or
+	// paralogous bin cannot underflow to 0 in float64 or float32 (float32 min
+	// normal is ~1.18e-38) and wipe out forward/backward probabilities across
+	// the chromosome.
+	hmmEmisFloor = 1e-30
+	// hmmJumpProb mixes a tiny stationary-prior teleportation probability into
+	// non-zero-gap transitions: T_robust(j→j') = (1−ε)T(j→j') + ε·prior(j').
+	// Kept far below hmmEmisFloor (1e-35 << 1e-30) so a single outlier bin
+	// cannot yank the state away from its neighbours, while a sustained block
+	// jump (≥2 bins) still recovers cleanly without underflow.
+	hmmJumpProb = 1e-35
+	hmmFGrid    = 41 // grid points for the shared frequency f (two-bulk)
 	// hmmBinMorgans: markers closer than this (0.05 cM) share one HMM step;
 	// their reads are combined. A crossover inside a bin is rare (≈ U·5e-4 per
 	// bin), so this barely changes the LOD but makes dense marker sets cheap.
@@ -197,10 +208,12 @@ func (m *poolModel) forwardStep(dst, src, _ []float64, t *stepTables) {
 		return
 	}
 	clear(dst)
+	srcSum := 0.0
 	for j, v := range src {
 		if v == 0 {
 			continue
 		}
+		srcSum += v
 		nl := binomInto(t.lossBuf, j, t.a, t.ra, t.powA[j])
 		ng := binomInto(t.gainBuf, m.U-j, t.b, t.rb, t.powB[m.U-j])
 		gain := t.gainBuf[:ng]
@@ -212,6 +225,11 @@ func (m *poolModel) forwardStep(dst, src, _ []float64, t *stepTables) {
 			}
 		}
 	}
+	jump := hmmJumpProb * srcSum
+	keep := 1 - hmmJumpProb
+	for j := range dst {
+		dst[j] = keep*dst[j] + jump*m.prior[j]
+	}
 }
 
 // backwardStep sets dst(j) = Σ_j' T(j→j') src(j') for the same transition.
@@ -220,6 +238,12 @@ func (m *poolModel) backwardStep(dst, src, _ []float64, t *stepTables) {
 		copy(dst, src)
 		return
 	}
+	mix := 0.0
+	for j, v := range src {
+		mix += m.prior[j] * v
+	}
+	jump := hmmJumpProb * mix
+	keep := 1 - hmmJumpProb
 	for j := range dst {
 		nl := binomInto(t.lossBuf, j, t.a, t.ra, t.powA[j])
 		ng := binomInto(t.gainBuf, m.U-j, t.b, t.rb, t.powB[m.U-j])
@@ -233,7 +257,7 @@ func (m *poolModel) backwardStep(dst, src, _ []float64, t *stepTables) {
 			}
 			s += t.lossBuf[l] * inner
 		}
-		dst[j] = s
+		dst[j] = keep*s + jump
 	}
 }
 
@@ -290,7 +314,7 @@ func (m *poolModel) binEmission(e []float64, data hmmBulkData, lo, hi int, cache
 		mx = math.Max(mx, v)
 	}
 	for j := range e {
-		e[j] = math.Exp(e[j] - mx)
+		e[j] = math.Max(math.Exp(e[j]-mx), hmmEmisFloor)
 	}
 }
 
@@ -334,10 +358,12 @@ func (m *poolModel) chromLikelihoods(data hmmBulkData, binStart []int, dM []floa
 			sum += cur[j]
 		}
 		emis[x] = er
-		if sum <= 0 {
-			sum = hmmTiny
-		}
 		row := make([]float32, S)
+		if !(sum > 0) {
+			// Defense-in-depth: never propagate an all-zero forward state.
+			copy(cur, m.prior)
+			sum = 1
+		}
 		for j := range cur {
 			cur[j] /= sum
 			row[j] = float32(cur[j])
@@ -366,6 +392,11 @@ func (m *poolModel) chromLikelihoods(data hmmBulkData, binStart []int, dM []floa
 				for j := range beta {
 					beta[j] /= mx
 				}
+			} else {
+				// Defense-in-depth: never propagate an all-zero backward state.
+				for j := range beta {
+					beta[j] = 1
+				}
 			}
 		}
 		row := alpha[x]
@@ -382,12 +413,22 @@ func (m *poolModel) chromLikelihoods(data hmmBulkData, binStart []int, dM []floa
 			if mx > 0 {
 				row[j] = float32(scratch[j] / mx)
 			} else {
-				row[j] = 0
+				// Flat uninformative likelihood (LOD = 0) instead of all-zero underflow.
+				row[j] = 1
 			}
 		}
 		copy(next, beta)
 	}
 	return alpha
+}
+
+func hasPositive(v []float32) bool {
+	for _, x := range v {
+		if x > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // markerBins returns one bin per marker (for callers without binning).
@@ -401,6 +442,9 @@ func markerBins(n int) []int {
 
 // lodOneBulk: log10 max_j L(j) − log10 Σ prior(j)·L(j); L has max 1.
 func (m *poolModel) lodOneBulk(L []float32) float64 {
+	if !hasPositive(L) {
+		return 0
+	}
 	s := 0.0
 	for j, v := range L {
 		s += m.prior[j] * float64(v)
@@ -428,6 +472,9 @@ func newTwoBulkLOD(mh, ml *poolModel) *twoBulkLOD {
 // lod: both L vectors have max 1, so the numerator is 0 and the LOD is minus
 // the log10 of the best shared-frequency likelihood.
 func (t *twoBulkLOD) lod(LH, LL []float32) float64 {
+	if !hasPositive(LH) || !hasPositive(LL) {
+		return 0
+	}
 	ll := make([]float64, len(t.fGrid))
 	best := 0
 	for i := range t.fGrid {
@@ -464,6 +511,9 @@ const lodUpperStride = 8
 // each genome's maximum LOD, so it skips the exact LOD wherever the bound is
 // already below the running maximum.
 func (t *twoBulkLOD) lodUpper(LH, LL []float32) float64 {
+	if !hasPositive(LH) || !hasPositive(LL) {
+		return 0
+	}
 	best := math.Inf(-1)
 	for i := lodUpperStride / 2; i < len(t.fGrid); i += lodUpperStride {
 		sh, sl := 0.0, 0.0

@@ -25,20 +25,25 @@ import (
 //   - G family (NZGstat): G′ (one-bulk G1) standardised by its null mean and
 //     SD at the marker, v₂ = (G′ − E₀[G′])/SD₀[G′].
 //
-// Each vᵢ becomes a one-sided normal score sᵢ = Φ⁻¹(F₀ᵢ(vᵢ)), F₀ᵢ the pooled
-// null distribution of vᵢ (empirical in the body, an exponential tail beyond
-// its 99th percentile), so sᵢ ~ N(0, 1) under the null whatever the shape of
-// the statistic (G′ is right-skewed; |ΔSI| folded; √ΔSI²c has mass at 0).
-// NZGstat is s₂. The two are combined by Stouffer's method corrected for
-// their null correlation r:
+// Each vᵢ becomes a non-negative one-sided half-normal score
+// sᵢ⁺ = Φ⁻¹((1 + F₀ᵢ(vᵢ))/2) ≥ 0, F₀ᵢ the pooled null distribution of vᵢ
+// (empirical in the body, an exponential tail beyond its 99th percentile).
+// Under the null, sᵢ⁺ ~ |N(0, 1)| whatever the shape of the statistic (for
+// v₁ = Z² with Z ~ N(0, 1), F₀(z²) = 2Φ(|z|) − 1 so s₁⁺ = |z| identically,
+// avoiding the infinite-slope downward V-cusp at ΔSI = 0 that Φ⁻¹(F₀(z²))
+// produced). NZGstat remains the two-sided normal score Φ⁻¹(F₀₂(v₂)). The two
+// half-normal scores are combined by Stouffer's method corrected for their
+// null correlation r:
 //
-//	DsiGconsensusZ = (s₁ + s₂) / √(2 + 2r)
+//	DsiGconsensusZ = (s₁⁺ + s₂⁺) / √(2 + 2r) ≥ 0
 //
-// The per-marker null moments of G, the root-mean-square of z, the two null
-// distributions and r are estimated from their own null genomes
-// (consensusMomentReps), separate from those that set the thresholds; the
-// thresholds are genome-wide quantiles of the maximum DsiGconsensusZ over the
-// threshold genomes (extremeQuantile), as for every other statistic.
+// The per-marker null moments of G (smoothed along each chromosome with the
+// same Gaussian bandwidth σ = W/2 to remove knot-to-knot Monte Carlo jitter),
+// the root-mean-square of z, the two null distributions and r are estimated
+// from their own null genomes (consensusMomentReps), separate from those that
+// set the thresholds; the thresholds are genome-wide quantiles of the maximum
+// DsiGconsensusZ over the threshold genomes (extremeQuantile), as for every
+// other statistic.
 //
 // ΔSI and G′ are two views of the same reads, so r is high (about 0.9 on
 // simulated F2 data) and the consensus carries little beyond ΔSI alone; r is
@@ -134,14 +139,20 @@ func (c *consensusSpec) z(s *SmoothedStats) float64 {
 }
 
 // scores returns NZDeltaSI, NZGstat and DsiGconsensusZ at a marker whose G
-// null moments are (mean, sd).
+// null moments are (mean, sd). DsiGconsensusZ combines the non-negative
+// half-normal scores s₁⁺ = Φ⁻¹((1+F₁(nzd²))/2) and s₂⁺ = Φ⁻¹((1+F₂(v₂))/2)
+// so that ΔSI zero crossings stay smooth (slope ±1 at 0 instead of an
+// infinite-slope downward cusp) while preserving exact Z-score scaling in the
+// QTL upper tail.
 func (m *ConsensusModel) scores(c *consensusSpec, s *SmoothedStats, mean, sd float64) (nzd, nzg, cons float64) {
 	if m.DSIScale > 0 {
 		nzd = c.z(s) / m.DSIScale
 	}
-	s1 := m.CDF1.score(nzd * nzd)
-	nzg = m.CDF2.score(standardise(c.g(s), mean, sd))
-	return nzd, nzg, (s1 + nzg) / stoufferNorm(m.R)
+	v2 := standardise(c.g(s), mean, sd)
+	s1 := m.CDF1.scoreHalfNormal(nzd * nzd)
+	s2 := m.CDF2.scoreHalfNormal(v2)
+	nzg = m.CDF2.score(v2)
+	return nzd, nzg, (s1 + s2) / stoufferNorm(m.R)
 }
 
 func standardise(x, mean, sd float64) float64 {
@@ -191,6 +202,7 @@ const maxConsensusSamples = 2_000_000
 // consensusFitter accumulates the moment genomes, in replicate order.
 type consensusFitter struct {
 	spec     *consensusSpec
+	bw       float64 // Gaussian bandwidth (bp) used to smooth per-knot G moments along each chromosome
 	chrom    []string // scored markers of a null genome (the same in every one)
 	pos      []int64
 	gSum     []float64
@@ -206,8 +218,8 @@ type consensusFitter struct {
 	expected int
 }
 
-func newConsensusFitter(spec *consensusSpec, reps int) *consensusFitter {
-	return &consensusFitter{spec: spec, expected: reps}
+func newConsensusFitter(spec *consensusSpec, reps int, bw float64) *consensusFitter {
+	return &consensusFitter{spec: spec, expected: reps, bw: bw}
 }
 
 // add takes one null genome's scored markers.
@@ -251,6 +263,9 @@ func (f *consensusFitter) model() (*ConsensusModel, []float64, []float64, error)
 		mean[k] = f.gSum[k] / n
 		sd[k] = math.Sqrt(math.Max(f.gSq[k]-n*mean[k]*mean[k], 0) / (n - 1))
 	}
+	if f.bw > 0 {
+		smoothMomentsByChrom(f.chrom, f.pos, mean, sd, f.bw)
+	}
 	m := &ConsensusModel{Moments: map[string]*GMoments{}, Reps: f.reps}
 	if f.nz > 0 {
 		m.DSIScale = math.Sqrt(f.z2 / float64(f.nz))
@@ -276,10 +291,64 @@ func (f *consensusFitter) model() (*ConsensusModel, []float64, []float64, error)
 	m.CDF1, m.CDF2 = fitNullCDF(v1), fitNullCDF(v2)
 	s1, s2 := make([]float64, len(v1)), make([]float64, len(v2))
 	for i := range v1 {
-		s1[i], s2[i] = m.CDF1.score(v1[i]), m.CDF2.score(v2[i])
+		s1[i], s2[i] = m.CDF1.scoreHalfNormal(v1[i]), m.CDF2.scoreHalfNormal(v2[i])
 	}
 	m.R = pearson(s1, s2)
 	return m, mean, sd, nil
+}
+
+// smoothMomentsByChrom smooths per-knot null G means and SDs in place along
+// each chromosome with a Gaussian kernel of bandwidth bw (bp, truncated at
+// ±3·bw). Because Sm_Gstat itself is smoothed at bandwidth bw, its true null
+// mean and SD vary on the same scale; smoothing removes knot-to-knot Monte
+// Carlo jitter from finite null replicates without biasing the scale.
+func smoothMomentsByChrom(chrom []string, pos []int64, mean, sd []float64, bw float64) {
+	if bw <= 0 || len(pos) < 2 {
+		return
+	}
+	inv2s2 := 1.0 / (2 * bw * bw)
+	cutoff := 3.0 * bw
+	smMean := make([]float64, len(pos))
+	smSD := make([]float64, len(pos))
+	for start := 0; start < len(pos); {
+		end := start + 1
+		for end < len(pos) && chrom[end] == chrom[start] {
+			end++
+		}
+		for i := start; i < end; i++ {
+			xi := float64(pos[i])
+			var wSum, mSum, sSum float64
+			for j := i; j >= start; j-- {
+				d := xi - float64(pos[j])
+				if d > cutoff {
+					break
+				}
+				w := math.Exp(-d * d * inv2s2)
+				wSum += w
+				mSum += w * mean[j]
+				sSum += w * sd[j]
+			}
+			for j := i + 1; j < end; j++ {
+				d := float64(pos[j]) - xi
+				if d > cutoff {
+					break
+				}
+				w := math.Exp(-d * d * inv2s2)
+				wSum += w
+				mSum += w * mean[j]
+				sSum += w * sd[j]
+			}
+			if wSum > 0 {
+				smMean[i] = mSum / wSum
+				smSD[i] = sSum / wSum
+			} else {
+				smMean[i], smSD[i] = mean[i], sd[i]
+			}
+		}
+		start = end
+	}
+	copy(mean, smMean)
+	copy(sd, smSD)
 }
 
 func median(x []float64) float64 {
@@ -380,6 +449,32 @@ func fitNullCDF(x []float64) NullCDF {
 	return c
 }
 
+// cdfProb returns the empirical null probability F(v) ∈ [0, 1 − cdfTailP] for
+// v ≤ Knots[last]. Ties (e.g. a mass at 0) get the midpoint of their
+// probability range.
+func (c *NullCDF) cdfProb(v float64) float64 {
+	i := sort.SearchFloat64s(c.Knots, v) // first knot ≥ v
+	switch {
+	case c.Knots[i] == v:
+		j := i
+		for j+1 < cdfKnots && c.Knots[j+1] == v {
+			j++
+		}
+		if i == 0 && v <= c.Min { // a mass at the minimum reaches down to 0
+			return float64(j+1) / 2 * cdfStep
+		}
+		return float64(i+j+2) / 2 * cdfStep
+	case i == 0:
+		if v <= c.Min || c.Knots[0] <= c.Min {
+			return 0
+		}
+		return (v - c.Min) / (c.Knots[0] - c.Min) * cdfStep
+	default:
+		lo, hi := c.Knots[i-1], c.Knots[i]
+		return (float64(i) + (v-lo)/(hi-lo)) * cdfStep
+	}
+}
+
 // score returns Φ⁻¹(F(v)), the normal score of v under the null
 // distribution: N(0, 1) for null samples. Ties (e.g. a mass at 0) get the
 // midpoint of their probability range.
@@ -392,29 +487,24 @@ func (c *NullCDF) score(v float64) float64 {
 		return normalUpperLog(-math.Log(cdfTailP) + (v-last)/c.Beta)
 	}
 	pMin := 0.5 / float64(max(c.N, 1))
-	i := sort.SearchFloat64s(c.Knots, v) // first knot ≥ v
-	var p float64
-	switch {
-	case c.Knots[i] == v:
-		j := i
-		for j+1 < cdfKnots && c.Knots[j+1] == v {
-			j++
-		}
-		p = float64(i+j+2) / 2 * cdfStep
-		if i == 0 && v <= c.Min { // a mass at the minimum reaches down to 0
-			p = float64(j+1) / 2 * cdfStep
-		}
-	case i == 0:
-		if v <= c.Min || c.Knots[0] <= c.Min {
-			p = pMin
-		} else {
-			p = pMin + (v-c.Min)/(c.Knots[0]-c.Min)*(cdfStep-pMin)
-		}
-	default:
-		lo, hi := c.Knots[i-1], c.Knots[i]
-		p = (float64(i) + (v-lo)/(hi-lo)) * cdfStep
-	}
+	p := c.cdfProb(v)
 	return normalQuantile(math.Min(math.Max(p, pMin), 1-cdfTailP))
+}
+
+// scoreHalfNormal returns Φ⁻¹((1 + F(v))/2) ≥ 0, mapping the null distribution
+// to |N(0, 1)|. For v = Z² with Z ~ N(0, 1), F(z²) = 2Φ(|z|) − 1 so this
+// equals |z| identically with no singularity at v = 0, and in the upper tail
+// it continues smoothly as P(|Z| > s) = cdfTailP·exp(−(v − last)/β).
+func (c *NullCDF) scoreHalfNormal(v float64) float64 {
+	if len(c.Knots) == 0 {
+		return 0
+	}
+	last := c.Knots[cdfKnots-1]
+	if v > last { // P(Z > s) = (cdfTailP/2)·exp(−(v − last)/β)
+		return normalUpperLog(-math.Log(cdfTailP/2) + (v-last)/c.Beta)
+	}
+	p := 0.5 + 0.5*math.Min(math.Max(c.cdfProb(v), 0), 1-cdfTailP)
+	return normalQuantile(p)
 }
 
 // normalUpperLog returns z with P(Z > z) = exp(−L), accurate for any L > 0
