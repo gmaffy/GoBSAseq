@@ -23,9 +23,13 @@ type Population struct {
 	// BCn 2(1 − q/2)/(1 − q) with q = 0.5^n; BCnF2 (4 − q′)/(3 − q′) with
 	// q′ = 0.5^(n−1).
 	VarScale float64
-	// MapExpansion is the number of meioses' worth of recombination the
-	// population's chromosomes carry relative to one F2 meiosis: F2 1, F3 1.5,
-	// F4 1.75, RIL 2, BCn n, BCnF2 n + 1.
+	// MapExpansion is the breakpoint density of one of the population's
+	// chromosomes relative to an F2 chromosome (one F1 meiosis): F2 1, F3 1.5,
+	// F4 1.75, RIL 2. In BCn only the donor-carrying chromosome recombines
+	// usefully: a BCn chromosome descends through n meioses of plants that are
+	// heterozygous only where they still carry donor DNA, giving
+	// n/(2(1 − 0.5^n)) (BC1 1, BC2 4/3, BC3 12/7). Selfing a BCn plant makes
+	// each chromosome a BC(n+1) gamete, so BCnF2 is (n+1)/(2(1 − 0.5^(n+1))).
 	MapExpansion float64
 }
 
@@ -60,12 +64,18 @@ func ParsePopulation(name string) (Population, error) {
 		}
 		if f2 {
 			q := math.Pow(0.5, float64(n-1))
-			return Population{p, p0, (4 - q) / (3 - q), float64(n + 1)}, nil
+			return Population{p, p0, (4 - q) / (3 - q), bcMapExpansion(n + 1)}, nil
 		}
 		q := math.Pow(0.5, float64(n))
-		return Population{p, p0, 2 * (1 - 0.5*q) / (1 - q), float64(n)}, nil
+		return Population{p, p0, 2 * (1 - 0.5*q) / (1 - q), bcMapExpansion(n)}, nil
 	}
 	return Population{}, unknownPopulation(name)
+}
+
+// bcMapExpansion is MapExpansion for a chromosome that has passed through n
+// backcross meioses: n/(2(1 − 0.5^n)).
+func bcMapExpansion(n int) float64 {
+	return float64(n) / (2 * (1 - math.Pow(0.5, float64(n))))
 }
 
 func unknownPopulation(name string) error {

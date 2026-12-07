@@ -89,8 +89,6 @@ type FinalQTL struct {
 	Statistics string
 }
 
-func (q FinalQTL) geneSpaceRegion() (string, int, int) { return q.Chrom, int(q.Start), int(q.Stop) }
-
 // consensusRegion is one method's region in the consensus.
 type consensusRegion struct {
 	method     string

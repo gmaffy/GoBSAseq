@@ -25,7 +25,7 @@ go build -o gobsaseq
   -o results
 
 # Check output
-ls results/goBSAseqResults/<timestamp>/
+ls results/goBSAseqResults/
 # plots/  qtls/  stats/
 ```
 
@@ -38,14 +38,17 @@ ls results/goBSAseqResults/<timestamp>/
 ```bash
 gobsaseq -V <vcf> -P <parents> -B <bulks> [options]
 
-# Or with BAMs/reads instead of (or alongside) a VCF:
-gobsaseq -V <vcf> -P <parents> -B <bulks> \
-  --parents-bams hp.bam,lp.bam --bulks-bams hb.bam,lb.bam [options]
+# Or from BAM/CRAM files instead of a VCF (variants are called first; sample
+# names come from each file's @RG SM tag, so -P/-B are not needed):
+gobsaseq -r ref.fa --parents-bams hp.bam,lp.bam --bulks-bams hb.bam,lb.bam [options]
 
-gobsaseq -V <vcf> -P <parents> -B <bulks> \
-  --hp-reads fwd.fq,rev.fq --lp-reads fwd.fq,rev.fq \
-  --hb-reads fwd.fq,rev.fq --lb-reads fwd.fq,rev.fq [options]
+# Or from a config file of "flag-name: value" lines (flags on the command
+# line override it); CreateTemplate writes a commented template:
+gobsaseq CreateTemplate -f config.txt
+gobsaseq --config config.txt
 ```
+
+A failed run exits with status 1 and prints the error.
 
 ### CLI Flags
 
@@ -65,19 +68,17 @@ gobsaseq -V <vcf> -P <parents> -B <bulks> \
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--parents-bams` | string | — | Parent BAM files: `high.bam,low.bam` |
-| `--bulks-bams` | string | — | Bulk BAM files: `high.bam,low.bam` |
-| `--hp-reads` | string | — | High parent reads: `fwd.fq,rev.fq` |
-| `--lp-reads` | string | — | Low parent reads: `fwd.fq,rev.fq` |
-| `--hb-reads` | string | — | High bulk reads: `fwd.fq,rev.fq` |
-| `--lb-reads` | string | — | Low bulk reads: `fwd.fq,rev.fq` |
+| `-c` / `--config` | string | — | Config file of `flag-name: value` lines (`CreateTemplate` writes one); command-line flags override it |
+| `--parents-bams` | string | — | Parent BAM/CRAM files: `high.bam,low.bam` (leave a side empty to skip it, e.g. `,low.bam`) |
+| `--bulks-bams` | string | — | Bulk BAM/CRAM files: `high.bam,low.bam` |
+| `--hp-reads` … `--lb-reads` | string | — | FASTQ pairs (`fwd.fq,rev.fq`): **not supported yet**; align and pass BAMs |
 
 #### Smoothing & Statistics
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-w` / `--window-size` | int64 | `2000000` | Gaussian kernel width (bp); σ = width / 2 |
-| `-s` / `--step-size` | int64 | `100000` | Reserved for future regular-grid summaries; marker-centred smoothing does not currently use it |
+| `-s` / `--step-size` | int64 | `100000` | Smoothing grid spacing on dense chromosomes: kernels are evaluated on this grid and interpolated to markers; capped at window/40 |
 | `-m` / `--population` | string | `F2` | Population: `F2`, `F3`, `RIL`, `BC{n}H`, `BC{n}L`, `BC{n}F2H`, `BC{n}F2L` |
 | `--brm-alpha` | float64 | `0.01` | BRM genome-wide error rate: the chance that a genome without QTLs gets any BRM block. Also BRM's level in the final QTL overlap, matching the HMM LOD and DsiGconsensusZ p99 |
 | `--merge-distance` | int | `0` | Gap in bp within which same-direction regions are joined (0 = smoothing σ, window/2) |
@@ -93,8 +94,8 @@ gobsaseq -V <vcf> -P <parents> -B <bulks> \
 | `--min-QD-SNP` | `2.0` | Min quality-by-depth |
 | `--min-QUAL-SNP` | `30.0` | Min variant quality |
 | `--min-MQ-SNP` | `40.0` | Min RMS mapping quality |
-| `--min-SOR-SNP` | `3.0` | Max strand odds ratio |
-| `--min-FS-SNP` | `60.0` | Max FisherStrand bias |
+| `--max-SOR-SNP` | `3.0` | Max strand odds ratio (`--min-SOR-SNP` is a deprecated alias) |
+| `--max-FS-SNP` | `60.0` | Max FisherStrand bias (`--min-FS-SNP` is a deprecated alias) |
 | `--min-MQRankSum-SNP` | `-12.5` | Min MQ rank sum |
 | `--min-ReadPosRankSum-SNP` | `-8.0` | Min read position rank sum |
 
@@ -105,6 +106,7 @@ gobsaseq -V <vcf> -P <parents> -B <bulks> \
 | `--min-QD-INDEL` | `2.0` | Min quality-by-depth |
 | `--min-QUAL-INDEL` | `30.0` | Min variant quality |
 | `--max-FS-INDEL` | `200.0` | Max FisherStrand bias |
+| `--min-ReadPosRankSum-INDEL` | `-20.0` | Min read position rank sum |
 | `--max-SOR-INDEL` | `10.0` | Max strand odds ratio |
 
 GATK semantics apply: a record fails only when an annotation is **present** and beyond its threshold (absent annotations pass, as in `VariantFiltration`). Records whose FILTER is not `PASS`/`.` are rejected. `--light-filtering` keeps FS/SOR but drops the two rank-sum tests, which are unreliable near allele fixation in pooled samples.
@@ -129,7 +131,6 @@ GATK semantics apply: a record fails only when an annotation is **present** and 
 - **One parent + one bulk** (`hphb`, `hplb`, `lphb`, `lplb`): a bulk fixed for the parent's allele cannot be told apart from a non-segregating site. Such sites are kept by default (they may be QTL markers); `--require-nonparent-allele` drops them.
 - **Rejection report**: at the end of filtering, the number of records removed by each rule is printed, so the cost of every filter is visible.
 - **Inputs**: `.vcf`, `.vcf.gz` (bgzip is decompressed on several threads; plain gzip on one thread) and FreeBayes-style RO/AO when AD is absent. For pooled bulks called with GATK HaplotypeCaller, set `--max-reads-per-alignment-start 0`; the default (50) caps AD in deep bulks. Site-level annotations (QD, FS, …) describe all samples in the VCF, so in a large cohort VCF they mostly reflect the other samples.
-| `--min-ReadPosRankSum-INDEL` | `-20.0` | Min read position rank sum |
 
 #### Gene Space Analysis (Optional)
 
@@ -138,11 +139,15 @@ GATK semantics apply: a record fails only when an annotation is **present** and 
 | `--snpEffDB` | snpEff database ID (e.g., `GRCh38.p13`) |
 | `--gff` | GFF3 annotation file |
 | `--gene-space-span` | Gene space analysis on each final QTL's span instead of its consensus core |
+| `--trait` | Trait profile for description-term scoring (default `disease-resistance`) |
+| `--min-concordance` | Concordance a variant needs to count as following the QTL (default `0.9`) |
 | `--cds` | CDS FASTA file |
 | `-r` / `--reference` | Reference genome FASTA |
 | `--protein` | Protein FASTA file |
-| `--gene-descriptions` | Gene descriptions TSV (`gene_id\tdescription`) |
-| `--prg` | PRG (pangenome graph) blast file |
+| `--gene-descriptions` | Optional gene descriptions TSV (`gene_id\tdescription`); adds description-term scoring |
+| `--prg` | Optional PRG (pangenome graph) blast file; adds PRG-hit scoring |
+
+Gene space runs on the consensus final QTLs. Candidate variants are taken from the input VCF (read through its `.tbi` index when there is one), annotated with SnpEff, and ranked per gene by genome-whisperer's GeneSpace. A variant's concordance comes from the bulks' **read counts**, not genotype calls (a pooled bulk is called 0/1 at almost any allele frequency): it is the posterior probability, with equal priors, that the variant's ΔSI (or one-bulk AFDev) follows the smoothed QTL signal at its position rather than being an unlinked segregating variant. Variants are scored only where BRM is significant; parents' homozygous calls fix which allele is the high-parent one.
 
 ---
 
@@ -192,7 +197,7 @@ Use `None` for missing roles: `-P None -B bulk_high,bulk_low` for bulks-only ana
 
 ## Output
 
-Results are written to `<out>/goBSAseqResults/<timestamp>/`:
+Results are written to `<out>/goBSAseqResults/` (a re-run into the same `--out` overwrites them):
 
 ```
 stats/
@@ -210,8 +215,9 @@ qtls/
 plots/
   *.individual_plots.html          # Per-statistic charts with thresholds (both tails), BRM blocks shaded
   *.dsigconsensusz.html            # DsiGconsensusZ with its genome-wide thresholds
-genespace/  (if annotation enabled)
-  *.genes_in_qtls.tsv              # Genes overlapping QTL regions
+gene_space/  (with --snpEffDB and --gff)
+  *.qtl_candidates.vcf.gz (+.tbi)  # Variants in the consensus QTLs (± 2 kb), records whole, old ANN/EFF removed
+  GeneSpace_<chrom>_<start>-<stop>.xlsx / .tsv  # Genes in each QTL, ranked (genome-whisperer GeneSpace)
 ```
 
 ### Key Columns

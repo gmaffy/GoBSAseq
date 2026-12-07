@@ -3,11 +3,14 @@ package filter
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -269,26 +272,48 @@ var dropNames = [nDrops]string{
 	dropNonParent:    "bulk lacks the non-parent allele (--require-nonparent-allele)",
 }
 
-// bulkCheck: called genotype (rejecting GATK cohort ./. no-calls even when AD
-// is populated), allele depths present, informative depth (REF + target ALT,
-// the reads the SNP-index uses) within bounds, and little support for other
-// ALTs. No GQ gate: in a pool, GQ tracks allele frequency and would bias the
-// SNP-index.
-func bulkCheck(s *SampleAD, minDepth, maxDepth int) drop {
+// bulkMissingGTAllowed reports whether a bulk sample with missing GT (./. or .)
+// carries enough genotyping evidence to trust its AD rather than dropping it as
+// an uncalled GATK cohort artifact:
+//   - If FORMAT/PL is present: accept iff at least one PL > 0 (rejecting
+//     explicit PL=0,0,0 uncalled/spanning-deletion blocks, while rescuing
+//     upstream diploid-GQ-masked pooled bulks such as PL=300,0,1800 or tied
+//     0/0-vs-0/1 PL=0,0,1800).
+//   - If FORMAT/PL is absent/'.': accept when GQ > 0 (proving the caller
+//     genotyped the site before GT masking), or when allowMissingGT is set
+//     (--allow-missing-bulk-gt).
+func bulkMissingGTAllowed(s *SampleAD, allowMissingGT bool) bool {
+	if s.HasPL {
+		return s.PLInformative
+	}
+	return s.GQ > 0 || allowMissingGT
+}
+
+// bulkCheck: called genotype (rejecting uninformative GATK cohort ./. no-calls
+// with PL=0,0,0 or GQ<=0, while rescuing ./. bulks backed by informative PL,
+// GQ > 0, or --allow-missing-bulk-gt), allele depths present, informative depth
+// (REF + target ALT, the reads the SNP-index uses) within bounds, and little
+// support for other ALTs. No GQ floor: in a pool, GQ tracks allele frequency
+// and would bias the SNP-index.
+func bulkCheck(s *SampleAD, minDepth, maxDepth int, allowMissingGT bool) (drop, bool) {
+	rescued := false
 	if s.GTMissing > 0 {
-		return dropMissingGT
+		if !bulkMissingGTAllowed(s, allowMissingGT) {
+			return dropMissingGT, false
+		}
+		rescued = true
 	}
 	switch d := s.Ref + s.Alt; {
 	case !s.HasAD:
-		return dropNoAD
+		return dropNoAD, false
 	case d == 0 || int(d) < minDepth:
-		return dropMinDepth
+		return dropMinDepth, false
 	case maxDepth > 0 && int(max(s.AlleleDepth(), s.DP)) > maxDepth:
-		return dropMaxDepth
+		return dropMaxDepth, false
 	case float64(s.Other) > secondAltMaxFraction*float64(s.AlleleDepth()):
-		return dropOtherAlt
+		return dropOtherAlt, false
 	}
-	return dropNone
+	return dropNone, rescued
 }
 
 // parentCheck: called genotype (rejecting ./. no-calls even when AD is
@@ -429,17 +454,21 @@ const (
 //     must show the allele the parent does NOT carry at least minNonParentReads
 //     times. Off by default: it removes non-segregating sites but also true QTL
 //     markers where the bulk is fixed for the parent's allele.
-func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, why drop) {
+func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, why drop, rescuedBulkGT bool) {
 	c := &f.cfg
 	if f.r.hb >= 0 {
-		if why = bulkCheck(&sa[f.r.hb], c.HighBulkDepth, c.HighBulkMaxDepth); why != dropNone {
-			return
+		var r bool
+		if why, r = bulkCheck(&sa[f.r.hb], c.HighBulkDepth, c.HighBulkMaxDepth, c.AllowMissingBulkGT); why != dropNone {
+			return false, why, false
 		}
+		rescuedBulkGT = rescuedBulkGT || r
 	}
 	if f.r.lb >= 0 {
-		if why = bulkCheck(&sa[f.r.lb], c.LowBulkDepth, c.LowBulkMaxDepth); why != dropNone {
-			return
+		var r bool
+		if why, r = bulkCheck(&sa[f.r.lb], c.LowBulkDepth, c.LowBulkMaxDepth, c.AllowMissingBulkGT); why != dropNone {
+			return false, why, false
 		}
+		rescuedBulkGT = rescuedBulkGT || r
 	}
 
 	twoBulks := f.r.hb >= 0 && f.r.lb >= 0
@@ -447,12 +476,12 @@ func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, wh
 	ha, la := -1, -1
 	if f.r.hp >= 0 {
 		if ha, why = parentCheck(&sa[f.r.hp], c.HighParentDepth, c.HighParentMaxDepth, c.MinGQ, !twoParents); why != dropNone {
-			return
+			return false, why, false
 		}
 	}
 	if f.r.lp >= 0 {
 		if la, why = parentCheck(&sa[f.r.lp], c.LowParentDepth, c.LowParentMaxDepth, c.MinGQ, !twoParents); why != dropNone {
-			return
+			return false, why, false
 		}
 	}
 
@@ -515,7 +544,7 @@ func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, wh
 	}
 
 	if twoParents && ha == la {
-		return false, dropParentsSame
+		return false, dropParentsSame, false
 	}
 	// The high-parent allele: the high parent's, else the one the low parent lacks.
 	highIsAlt = ha == 1 || (ha < 0 && la == 0)
@@ -528,7 +557,7 @@ func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, wh
 
 	if twoBulks && !twoParents && f.minPooledMAF > 0 {
 		if poolAF < f.minPooledMAF || poolAF > 1-f.minPooledMAF {
-			return false, dropSegregation
+			return false, dropSegregation, false
 		}
 	}
 	if !twoBulks && !twoParents && c.RequireNonParentAllele {
@@ -538,10 +567,10 @@ func (f *Filterer) bsaCheck(sa []SampleAD, diag *parentDiag) (highIsAlt bool, wh
 			nonParent = sa[b].Ref
 		}
 		if nonParent < minNonParentReads {
-			return false, dropNonParent
+			return false, dropNonParent, false
 		}
 	}
-	return highIsAlt, dropNone
+	return highIsAlt, dropNone, rescuedBulkGT
 }
 
 // ── per-record processing ─────────────────────────────────────────────────────
@@ -553,15 +582,16 @@ type passRec struct {
 }
 
 type batchResult struct {
-	seq      int
-	pass     []byte // rendered passing records
-	recs     []passRec
-	rej      []byte // rendered rejected records
-	sites    []Site
-	entering int // biallelic records entering the filter (after splitting)
-	drops    [nDrops]int
-	diag     parentDiag
-	nLines   int
+	seq           int
+	pass          []byte // rendered passing records
+	recs          []passRec
+	rej           []byte // rendered rejected records
+	sites         []Site
+	entering      int // biallelic records entering the filter (after splitting)
+	drops         [nDrops]int
+	rescuedBulkGT int
+	diag          parentDiag
+	nLines        int
 }
 
 // workerState holds per-goroutine scratch buffers and string interning.
@@ -704,10 +734,13 @@ func (f *Filterer) processLine(line []byte, ws *workerState, res *batchResult) {
 		for p := range views {
 			views[p] = biallelicView(&ws.raw[p], altPos+1)
 		}
-		highIsAlt, why := f.bsaCheck(views, &res.diag)
+		highIsAlt, why, rescued := f.bsaCheck(views, &res.diag)
 		if why != dropNone {
 			res.drops[why]++
 			continue
+		}
+		if rescued {
+			res.rescuedBulkGT++
 		}
 
 		if chrom == "" {
@@ -1029,14 +1062,16 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 	// Writer: restore input order, write outputs, record exact index positions.
 	bar := progressbar.Default(-1, "Filtering variants")
 	var (
-		sites    []Site
-		entries  []indexEntry
-		entering int
-		drops    [nDrops]int
-		diag     parentDiag
-		pending  = map[int]*batchResult{}
-		next     = 0
-		writeErr error
+		sites         []Site
+		entries       []indexEntry
+		needCSI       bool
+		entering      int
+		drops         [nDrops]int
+		rescuedBulkGT int
+		diag          parentDiag
+		pending       = map[int]*batchResult{}
+		next          = 0
+		writeErr      error
 	)
 	emit := func(res *batchResult) {
 		sites = append(sites, res.sites...)
@@ -1044,15 +1079,27 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 		for i, n := range res.drops {
 			drops[i] += n
 		}
+		rescuedBulkGT += res.rescuedBulkGT
 		diag.add(res.diag)
 		off := 0
 		for _, r := range res.recs {
 			rec := res.pass[off : off+r.n]
 			off += r.n
-			hfW.Reserve(len(rec))
-			beg := hfW.Pos()
-			hfW.Write(rec)
-			entries = append(entries, indexEntry{chrom: r.chrom, beg: r.beg, end: r.end, begV: beg, endV: hfW.Pos()})
+			if !needCSI && r.end > tbiMaxPos {
+				// Coordinates past 2^29 bp (~536.8 Mb, e.g. onion) cannot be
+				// addressed by .tbi. Release buffered index entries immediately
+				// so memory stays O(1) on giant genomes, and fall back to .csi.
+				needCSI = true
+				entries = nil
+			}
+			if needCSI {
+				hfW.Write(rec)
+			} else {
+				hfW.Reserve(len(rec))
+				beg := hfW.Pos()
+				hfW.Write(rec)
+				entries = append(entries, indexEntry{chrom: r.chrom, beg: r.beg, end: r.end, begV: beg, endV: hfW.Pos()})
+			}
 		}
 		if len(res.rej) > 0 {
 			badW.Write(res.rej)
@@ -1084,10 +1131,7 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 		return nil, 0, 0, fmt.Errorf("write filtered VCF: %w", writeErr)
 	}
 
-	if err := writeTabix(hfPath+".tbi", hfW, entries); err != nil {
-		os.Remove(hfPath + ".tbi")
-		color.Yellow("Tabix index not written: %v", err)
-	}
+	writeVCFIndex(hfPath, hfW, entries, needCSI)
 
 	color.Blue("Hard filtering complete:\n%d variant records entered the filter (after multi-allelic splitting).\n%d passed.\n%d rejected:",
 		entering, len(sites), entering-len(sites))
@@ -1096,8 +1140,307 @@ func (f *Filterer) run(br *bufio.Reader) ([]Site, int, int, error) {
 			color.Blue("  %10d  %s", n, dropNames[i])
 		}
 	}
+	if rescuedBulkGT > 0 {
+		color.Cyan("Rescued %d passing sites with missing bulk GT (./.) backed by informative PL/GQ (or --allow-missing-bulk-gt).", rescuedBulkGT)
+	}
 	f.reportParentDiagnostics(diag)
 	return sites, entering, len(sites), nil
+}
+
+// Region is a 1-based inclusive genomic interval (chrom:Start-Stop).
+type Region struct {
+	Chrom string
+	Start int64
+	Stop  int64
+}
+
+// candidateCheck applies a relaxed sample-level check for QTL-region candidate
+// variant extraction (Stage 10 gene-space annotation). Unlike strict BSA-marker
+// filtering (bsaCheck), it does not discard potential causal variants due to
+// missing bulk GT (e.g. pooled indels or GQ-masked calls), low parent depth,
+// or pooled-MAF / non-parent-allele floors. It still excludes cohort-only 0/0
+// sites (no kept sample carries the ALT) and uninformative PL=0,0,0 no-calls.
+func (f *Filterer) candidateCheck(views []SampleAD) bool {
+	hasRealAlt := false
+	for i := range views {
+		s := &views[i]
+		if s.GTMissing > 0 && s.HasPL && !s.PLInformative {
+			continue
+		}
+		if s.Alt > 0 || s.GTAlt > 0 {
+			hasRealAlt = true
+			break
+		}
+	}
+	if !hasRealAlt {
+		return false
+	}
+	bulkOK := func(idx int) bool {
+		if idx < 0 {
+			return false
+		}
+		b := &views[idx]
+		if b.GTMissing > 0 && b.HasPL && !b.PLInformative {
+			return false
+		}
+		return b.Ref+b.Alt > 0 || b.DP > 0
+	}
+	return bulkOK(f.r.hb) || bulkOK(f.r.lb)
+}
+
+// annotationInfoKeys are INFO fields of earlier variant-effect annotation.
+// ExtractCandidateVCF drops them so SnpEff annotates the candidates afresh.
+var annotationInfoKeys = []string{"ANN", "EFF", "LOF", "NMD"}
+
+// ExtractCandidateVCF extracts all site-quality-passing, kept-sample
+// polymorphic variants overlapping regions from cfg.VCF into a BGZF-compressed
+// VCF (+ .tbi) at outPath for downstream gene-space / causal-variant
+// annotation. Relaxing BSA-marker-only filters (missing bulk GT, parent depth/
+// homozygosity, pooled MAF) prevents genuine causal mutations inside QTL
+// intervals from being hidden from annotation while avoiding whole-genome
+// annotation overhead.
+//
+// A record is written whole (multi-allelic records unsplit, genotypes
+// unchanged) when any of its ALTs passes, with earlier effect annotations
+// (annotationInfoKeys) removed. A bgzipped cfg.VCF with a .tbi index is read
+// through it, so only the regions are decompressed. It returns the records'
+// allele depths and genotypes for the mode's samples, by SiteKey, in slots
+// SlotHP…SlotLB (nil for a role the mode lacks). When no record qualifies,
+// no file is left at outPath.
+func ExtractCandidateVCF(cfg utils.AnalysisConfig, hfcfg utils.HardFilterConfig, bsaType string, keepIndices []int, regions []Region, outPath string) (map[SiteKey]SiteCounts, error) {
+	counts := map[SiteKey]SiteCounts{}
+	byChrom := make(map[string][]Region, len(regions))
+	for _, r := range regions {
+		if r.Chrom == "" || r.Stop < r.Start {
+			continue
+		}
+		byChrom[r.Chrom] = append(byChrom[r.Chrom], r)
+	}
+	if len(byChrom) == 0 {
+		return counts, nil
+	}
+
+	br, closeIn, indexed, err := openVCFRegions(cfg.VCF, byChrom)
+	if err != nil {
+		return nil, fmt.Errorf("open VCF %q: %w", cfg.VCF, err)
+	}
+	defer closeIn()
+	if indexed {
+		color.Blue("Reading the QTL regions of %s through its tabix index.", cfg.VCF)
+	}
+	h, err := ParseHeader(br)
+	if err != nil {
+		return nil, err
+	}
+	f, err := NewFilterer(h, cfg, hfcfg, bsaType, keepIndices)
+	if err != nil {
+		return nil, err
+	}
+	slots := [NumSlots]int{f.r.hp, f.r.lp, f.r.hb, f.r.lb}
+
+	if err := os.MkdirAll(filepath.Dir(outPath), 0775); err != nil {
+		return nil, fmt.Errorf("create candidate VCF dir: %w", err)
+	}
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		return nil, fmt.Errorf("create candidate VCF: %w", err)
+	}
+	defer outFile.Close()
+	bufOut := bufio.NewWriterSize(outFile, 1<<20)
+	bgW := newBGZFWriter(bufOut, -1)
+	outHdr := *f.h
+	outHdr.Meta = slices.DeleteFunc(slices.Clone(f.h.Meta), func(l string) bool {
+		return slices.ContainsFunc(annotationInfoKeys, func(k string) bool { return strings.HasPrefix(l, "##INFO=<ID="+k+",") })
+	})
+	if err := writeHeader(bgW, &outHdr, f.keep); err != nil {
+		_ = bgW.Close()
+		_ = bufOut.Flush()
+		return nil, err
+	}
+
+	ws := newWorkerState()
+	var (
+		lineBuf []byte
+		recBuf  []byte
+		infoBuf []byte
+		entries []indexEntry
+		needCSI bool
+	)
+	for {
+		var start int
+		lineBuf, start, err = readLineInto(br, lineBuf[:0])
+		if len(lineBuf) > start && lineBuf[start] != '#' {
+			line := lineBuf[start:]
+			rest, ok := splitTabs(line, ws.cols)
+			if ok && rest != nil {
+				if regs := byChrom[string(ws.cols[0])]; len(regs) > 0 {
+					pos, _ := strconv.ParseInt(string(ws.cols[1]), 10, 64)
+					refLen := len(ws.cols[3])
+					if pos >= 1 && refLen > 0 {
+						endPos := pos + int64(refLen) - 1
+						overlaps := false
+						for _, r := range regs {
+							if pos <= r.Stop && endPos >= r.Start {
+								overlaps = true
+								break
+							}
+						}
+						if overlaps {
+							filterOK := len(ws.cols[6]) == 0 || bytes.Equal(ws.cols[6], []byte("PASS")) || bytes.Equal(ws.cols[6], []byte("."))
+							if filterOK {
+								ws.alts = ws.alts[:0]
+								altField := ws.cols[4]
+								for {
+									j := bytes.IndexByte(altField, ',')
+									a := altField
+									if j >= 0 {
+										a = altField[:j]
+									}
+									ws.alts = append(ws.alts, a)
+									if j < 0 {
+										break
+									}
+									altField = altField[j+1:]
+								}
+								nReal := 0
+								for _, a := range ws.alts {
+									if isRealAlt(a) {
+										nReal++
+									}
+								}
+								if nReal > 0 {
+									fi := parseFormat(ws.cols[8], ws.keys)
+									ws.keys = fi.keys
+									nAlleles := len(ws.alts) + 1
+									found := 0
+									for col := 0; col <= f.maxCol; col++ {
+										j := bytes.IndexByte(rest, '\t')
+										field := rest
+										if j >= 0 {
+											field = rest[:j]
+										}
+										if p, ok := f.colToKeep[col]; ok {
+											ws.adBufs[p], ws.gtBufs[p] = parseSample(field, &fi, nAlleles, &ws.raw[p], ws.adBufs[p], ws.gtBufs[p])
+											found++
+										}
+										if j < 0 {
+											break
+										}
+										rest = rest[j+1:]
+									}
+									if found == len(f.keep) {
+										qual, hasQual := parseFloatField(ws.cols[5])
+										si := parseSiteInfo(ws.cols[7])
+										views := ws.views[:len(f.keep)]
+										chrom := ws.intern(ws.chroms, ws.cols[0])
+										pass := false
+										for altPos, a := range ws.alts {
+											if !isRealAlt(a) || !f.hardPass(qual, hasQual, &si, len(a) == refLen) {
+												continue
+											}
+											for p := range views {
+												views[p] = biallelicView(&ws.raw[p], altPos+1)
+											}
+											if f.candidateCheck(views) {
+												pass = true
+												break
+											}
+										}
+										if pass {
+											infoBuf = stripInfoKeys(infoBuf[:0], ws.cols[7], annotationInfoKeys)
+											ws.cols[7] = infoBuf
+											recBuf = f.appendSubset(recBuf[:0], ws.cols, ws)
+											end := int(pos) - 1 + refLen
+											if !needCSI && end > tbiMaxPos {
+												needCSI = true
+												entries = nil
+											}
+											if needCSI {
+												bgW.Write(recBuf)
+											} else {
+												bgW.Reserve(len(recBuf))
+												beg := bgW.Pos()
+												bgW.Write(recBuf)
+												entries = append(entries, indexEntry{chrom: chrom, beg: int(pos) - 1, end: end, begV: beg, endV: bgW.Pos()})
+											}
+											var sc SiteCounts
+											for i, k := range slots {
+												if k >= 0 {
+													sc.AD[i] = slices.Clone(ws.raw[k].ad)
+													sc.GT[i] = slices.Clone(ws.raw[k].gt)
+												}
+											}
+											counts[SiteKey{Chrom: chrom, Pos: int(pos), Ref: string(ws.cols[3]), Alt: string(ws.cols[4])}] = sc
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			_ = bgW.Close()
+			_ = bufOut.Flush()
+			return nil, fmt.Errorf("read VCF for QTL candidates: %w", err)
+		}
+	}
+
+	e1 := bgW.Close()
+	e2 := bufOut.Flush()
+	e3 := outFile.Close()
+	if err := errors.Join(e1, e2, e3); err != nil {
+		return nil, fmt.Errorf("write candidate VCF: %w", err)
+	}
+	if len(counts) == 0 {
+		os.Remove(outPath)
+		return counts, nil
+	}
+	writeVCFIndex(outPath, bgW, entries, needCSI)
+	return counts, nil
+}
+
+// stripInfoKeys appends info without the entries whose key is in keys ("."
+// if none remain).
+func stripInfoKeys(dst, info []byte, keys []string) []byte {
+	start := len(dst)
+	for e := range bytes.SplitSeq(info, []byte{';'}) {
+		k, _, _ := bytes.Cut(e, []byte{'='})
+		if len(e) == 0 || bytes.Equal(e, []byte{'.'}) || slices.Contains(keys, string(k)) {
+			continue
+		}
+		if len(dst) > start {
+			dst = append(dst, ';')
+		}
+		dst = append(dst, e...)
+	}
+	if len(dst) == start {
+		dst = append(dst, '.')
+	}
+	return dst
+}
+
+// writeVCFIndex writes a pure-Go .tbi index for standard chromosomes, or falls
+// back to a .csi index via `tabix -f -C -p vcf` when any record exceeded the
+// 2^29 bp (.tbi) coordinate limit (e.g. giant chromosomes such as onion).
+func writeVCFIndex(vcfPath string, bw *bgzfWriter, entries []indexEntry, needCSI bool) {
+	if needCSI {
+		os.Remove(vcfPath + ".tbi")
+		color.Yellow("Positions exceed 2^29 bp TBI limit; writing .csi index via tabix -C ...")
+		if out, err := exec.Command("tabix", "-f", "-C", "-p", "vcf", vcfPath).CombinedOutput(); err != nil {
+			os.Remove(vcfPath + ".csi")
+			color.Yellow("CSI index not written: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return
+	}
+	if err := writeTabix(vcfPath+".tbi", bw, entries); err != nil {
+		os.Remove(vcfPath + ".tbi")
+		color.Yellow("Tabix index not written: %v", err)
+	}
 }
 
 // parentWarnings inspects diag and returns human-readable diagnostic notes

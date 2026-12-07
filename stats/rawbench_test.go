@@ -34,7 +34,7 @@ func BenchmarkRawStats(b *testing.B) {
 			for i := range idxs {
 				idxs[i] = i
 			}
-			cfg := utils.AnalysisConfig{OutputDir: b.TempDir(), Population: "F2", RefParent: "high"}
+			cfg := utils.AnalysisConfig{OutputDir: b.TempDir(), Population: "F2", RefParent: "high", HighBulkSize: 20, LowBulkSize: 20}
 			color.Output, os.Stderr = io.Discard, devNull(b) // silence logs and progress bar
 			b.ResetTimer()
 			for range b.N {

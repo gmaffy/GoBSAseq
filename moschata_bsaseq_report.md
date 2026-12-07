@@ -5,6 +5,9 @@
 **Specified Samples:** Parents `MO975` (`DG`) & `MO1034` (`LG`); Bulks `4_DG_BULK` (`DG`) & `8_LG_BULK` (`LG`)  
 **Annotations:** `Cmoschata_v1.gff3`, `Cmoschata_CDS_v1.fa`, `Cmoschata_gene_description_v1.txt`, `MOSCHATA_PRG_TOP_HITS.txt`, `snpEffDB = Moschatav1`
 
+> [!NOTE]
+> **GoBSAseq Code Fix Status (2026-12-04):** All three `GoBSAseq` software bugs diagnosed in this report (GATK `./.:N,0` filtering leak, `HMMLOD = 300.854 / 600.0` underflow, and `DsiGconsensusZ` zero-crossing V-cusps / `GMoments` knot jitter + `yMin = 0` plot axis) have been **resolved in `commit 36cf438` (2026-12-02)**, along with parental IBS/Mendelian QC warnings and inverted-polarity warnings. The *C. moschata* biological findings (`CmAPRR2 p.Trp401*`, `qDG3.1`, and `MO975 == MO1034` sample identity) remain current.
+
 ---
 
 ## Executive Summary
@@ -217,7 +220,7 @@ Within `±150 kb` of the `9.40 Mb` `G′` / `ED⁴` peak (`306` genes in `±750 
 1. **Re-running `GoBSAseq` Right Now on This Dataset:**
    - Do **not** pass `MO975` as the `DG` parent from `MOSCHATA.v1.gatk_gatk.all.vcf.gz` (it is `99.97%` identical to `MO1034` and carries the `LG` `APRR2 p.Trp401*` allele!). Check your sequencing plate map / BAMs for `MO975` to verify whether `MO975` was swapped with an `MO1034`-derived line.
    - Pre-filter cohort `./.` genotypes (`bcftools view -s MO1034,4_DG_BULK,8_LG_BULK -g ^miss`) and run `GoBSAseq` in **`lp2b` mode (`-P None,MO1034 -B 4_DG_BULK,8_LG_BULK -S 20,16 -b 20,20`)** — as verified in our control run, `GoBSAseq` immediately detects both **`Cmo_Chr02` (`Consensus = yes`, `DsiG = 10.60`)** and **`Cmo_Chr03` (`BRM z = 3.82`)** in ~45 seconds!
-2. **Priority Code Fixes in `GoBSAseq` Uncovered by This Run:**
-   - **[fastfilter.go](file:///mnt/e/GitHub/GoBSAseq/filter/fastfilter.go#L273-L342):** Reject `s.GTMissing > 0` in both `parentCheck` and `bulkCheck` even when `s.HasAD == true`, and check `s.GTRef`/`s.GTAlt` in `parentAllele` so heterozygous `0/1` or `./.:N,0` GATK cohort records never pass as homozygous parents/bulks.
-   - **[hmm.go](file:///mnt/e/GitHub/GoBSAseq/stats/hmm.go#L430-L454):** Add a genotyping/mapping error floor ($\varepsilon \approx 10^{-3}$) in `emitInto` and guard `twoBulkLOD.lod` / `oneBulkLOD` when `LH` or `LL` underflows to zero so `HMMLOD` never outputs `300.854` or `600.000`.
-   - **[dsigconsensus.go](file:///mnt/e/GitHub/GoBSAseq/stats/dsigconsensus.go#L142-L265) & [plots.go](file:///mnt/e/GitHub/GoBSAseq/plots/plots.go#L572):** Smooth `GMoments` (`Mean`, `SD`) across chromosome knots to remove `100 kb` Monte Carlo jitter, and eliminate the negative $\Phi^{-1}(F(z^2))$ zero-crossing V-cusps (including setting `bidirectional = false` / `yMin = 0` on the `DsiGconsensusZ` plot).
+2. **Priority Code Fixes in `GoBSAseq` Uncovered by This Run *(All Resolved in `commit 36cf438`)*:**
+   - **FIXED — [fastfilter.go](file:///mnt/e/GitHub/GoBSAseq/filter/fastfilter.go#L277-L372) & [record.go](file:///mnt/e/GitHub/GoBSAseq/filter/record.go#L180-L195):** Rejects `s.GTMissing > 0` in both `parentCheck` and `bulkCheck` even when `s.HasAD == true`, requires called homozygous `GT` matching `AD` in `parentAllele`, and adds parental IBS/Mendelian QC warnings.
+   - **FIXED — [hmm.go](file:///mnt/e/GitHub/GoBSAseq/stats/hmm.go#L61-L72) & [hmm.go](file:///mnt/e/GitHub/GoBSAseq/stats/hmm.go#L295-L520):** Added `hmmEmisFloor = 1e-30`, stationary-prior teleportation `hmmJumpProb = 1e-35`, forward/backward non-zero guards, and `hasPositive` zero-likelihood guards so `HMMLOD` never outputs `300.854` or `600.000`.
+   - **FIXED — [dsigconsensus.go](file:///mnt/e/GitHub/GoBSAseq/stats/dsigconsensus.go#L147-L155), [dsigconsensus.go](file:///mnt/e/GitHub/GoBSAseq/stats/dsigconsensus.go#L305-L348) & [plots.go](file:///mnt/e/GitHub/GoBSAseq/plots/plots.go#L572):** Added Gaussian smoothing of `GMoments` (`smoothMomentsByChrom`), switched `DsiGconsensusZ` to non-negative half-normal `scoreHalfNormal` (eliminating zero-crossing V-cusps), bumped `nullCacheVersion = 2`, and set `bidirectional = false` (`yMin = 0`) on the `DsiGconsensusZ` plot.

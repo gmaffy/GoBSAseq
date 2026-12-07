@@ -202,7 +202,7 @@ const maxConsensusSamples = 2_000_000
 // consensusFitter accumulates the moment genomes, in replicate order.
 type consensusFitter struct {
 	spec     *consensusSpec
-	bw       float64 // Gaussian bandwidth (bp) used to smooth per-knot G moments along each chromosome
+	bw       float64  // Gaussian bandwidth (bp) used to smooth per-knot G moments along each chromosome
 	chrom    []string // scored markers of a null genome (the same in every one)
 	pos      []int64
 	gSum     []float64

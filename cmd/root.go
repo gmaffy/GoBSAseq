@@ -13,7 +13,9 @@ import (
 	"github.com/fatih/color"
 	"github.com/gmaffy/GoBSAseq/run"
 	"github.com/gmaffy/GoBSAseq/utils"
+	"github.com/gmaffy/genome-whisperer/genespace"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // rootCmd represents the base command when called without any subcommands
@@ -21,572 +23,407 @@ var rootCmd = &cobra.Command{
 	Use:   "GoBSAseq",
 	Short: "Pipeline for BSAseq analysis implemented in Go",
 	Long:  `Pipeline for BSAseq analysis implemented in Go.`,
-
-	Run: func(cmd *cobra.Command, args []string) {
-
-		ref := ""
-		gff := ""
-		cds := ""
-		protein := ""
-		geneDescriptions := ""
-		prg := ""
-		vcfFile := ""
-
-		highParentName := ""
-		lowParentName := ""
-
-		hpBam := ""
-		lpBam := ""
-		hbBam := ""
-		lbBam := ""
-
-		hpFwdReads := ""
-		hpRevReads := ""
-		lpFwdReads := ""
-		lpRevReads := ""
-		hbFwdReads := ""
-		hbRevReads := ""
-		lbFwdReads := ""
-		lbRevReads := ""
-
-		highBulkName := ""
-		lowBulkName := ""
-
-		var err error
-		configFilePath, _ := cmd.Flags().GetString("config")
-		if configFilePath != "" {
-			configFile, err := os.Open(configFilePath)
-			if err != nil {
-				color.Red("Error opening config file: %v", err)
-				return
-			}
-			defer configFile.Close()
-
-			scanner := bufio.NewScanner(configFile)
-			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-
-				if line == "" {
-					continue
-				}
-
-				parts := strings.SplitN(line, ":", 2)
-				if len(parts) != 2 {
-					continue
-				}
-
-				key := strings.TrimSpace(parts[0])
-				value := strings.TrimSpace(parts[1])
-
-				switch key {
-				case "Reference":
-					ref = value
-				case "gff":
-					gff = value
-				case "gene-descriptions":
-					geneDescriptions = value
-				case "prg":
-					prg = value
-				case "HighParentReads":
-					hpReads := strings.Split(value, " ")
-					if len(hpReads) == 3 {
-						hpFwdReads = hpReads[0]
-						hpRevReads = hpReads[1]
-						highParentName = hpReads[2]
-					}
-				case "LowParentReads":
-					lpReads := strings.Split(value, " ")
-					if len(lpReads) == 3 {
-						lpFwdReads = lpReads[0]
-						lpRevReads = lpReads[1]
-						lowParentName = lpReads[2]
-					}
-				case "HighBulkReads":
-					hbReads := strings.Split(value, " ")
-					if len(hbReads) == 3 {
-						hbFwdReads = hbReads[0]
-						hbRevReads = hbReads[1]
-						highBulkName = hbReads[2]
-					}
-				case "LowBulkReads":
-					lbReads := strings.Split(value, " ")
-					if len(lbReads) == 3 {
-						lbFwdReads = lbReads[0]
-						lbRevReads = lbReads[1]
-						lowBulkName = lbReads[2]
-					}
-				case "HighParentBam":
-					hpBam = value
-				case "LowParentBam":
-					lpBam = value
-				case "HighBulkBam":
-					hbBam = value
-				case "LowBulkBam":
-					lbBam = value
-				case "VCF":
-					vcfFile = value
-				}
-			}
-
-		} else {
-			vcfFile, _ = cmd.Flags().GetString("variant")
-
-			// ============================================  Bams ================================================ //
-			parentsBams, _ := cmd.Flags().GetString("parents-bams")
-			parentBamsLst := strings.Split(parentsBams, ",")
-			if len(parentBamsLst) == 2 {
-				hpBam = parentBamsLst[0]
-				lpBam = parentBamsLst[1]
-			}
-
-			bulksBams, _ := cmd.Flags().GetString("bulks-bams")
-			bulkBamsLst := strings.Split(bulksBams, ",")
-			if len(bulkBamsLst) == 2 {
-				hbBam = bulkBamsLst[0]
-				lbBam = bulkBamsLst[1]
-			}
-
-			// =========================================== Reads ==================================================== //
-
-			hpReads, _ := cmd.Flags().GetString("hp-reads")
-			hpReadsLst := strings.Split(hpReads, ",")
-			if len(hpReadsLst) == 2 {
-				hpFwdReads = hpReadsLst[0]
-				hpRevReads = hpReadsLst[1]
-			}
-
-			lpReads, _ := cmd.Flags().GetString("lp-reads")
-			lpReadsLst := strings.Split(lpReads, ",")
-			if len(lpReadsLst) == 2 {
-				lpFwdReads = lpReadsLst[0]
-				lpRevReads = lpReadsLst[1]
-			}
-
-			hbReads, _ := cmd.Flags().GetString("hb-reads")
-			hbReadsLst := strings.Split(hbReads, ",")
-			if len(hbReadsLst) == 2 {
-				hbFwdReads = hbReadsLst[0]
-				hbRevReads = hbReadsLst[1]
-
-			}
-
-			lbReads, _ := cmd.Flags().GetString("lb-reads")
-			lbReadsLst := strings.Split(lbReads, ",")
-			if len(lbReadsLst) == 2 {
-				lbFwdReads = lbReadsLst[0]
-				lbRevReads = lbReadsLst[1]
-			}
-
-			// =============================================== Names ================================================ //
-
-			parents, _ := cmd.Flags().GetString("parents")
-			parentNamesLst := strings.Split(parents, ",")
-			if len(parentNamesLst) == 2 {
-				highParentName = parentNamesLst[0]
-				lowParentName = parentNamesLst[1]
-			}
-
-			bulks, _ := cmd.Flags().GetString("bulks")
-			bulkNamesLst := strings.Split(bulks, ",")
-			if len(bulkNamesLst) == 2 {
-				highBulkName = bulkNamesLst[0]
-				lowBulkName = bulkNamesLst[1]
-			}
-
-			// ======================================= Gene Space Analysis ========================================== //
-
-			gff, _ = cmd.Flags().GetString("gff")
-			cds, _ = cmd.Flags().GetString("cds")
-			ref, _ = cmd.Flags().GetString("reference")
-			protein, _ = cmd.Flags().GetString("protein")
-			geneDescriptions, _ = cmd.Flags().GetString("gene-descriptions")
-			prg, _ = cmd.Flags().GetString("prg")
-
-		}
-
-		parentsDepth, _ := cmd.Flags().GetString("parents-depth")
-		bulksDepth, _ := cmd.Flags().GetString("bulks-depth")
-		bulksMaxDepth, _ := cmd.Flags().GetString("bulks-max-depth")
-		parentsMaxDepth, _ := cmd.Flags().GetString("parents-max-depth")
-		minGQ, _ := cmd.Flags().GetInt("min-GQ")
-		noSplitMultiallelic, _ := cmd.Flags().GetBool("no-split-multiallelic")
-		minPooledMAF, _ := cmd.Flags().GetFloat64("min-pooled-maf")
-		requireNonParent, _ := cmd.Flags().GetBool("require-nonparent-allele")
-		oneBulkP0Mode, _ := cmd.Flags().GetString("one-bulk-p0")
-		oneBulkP0Mode = strings.ToLower(strings.TrimSpace(oneBulkP0Mode))
-		if oneBulkP0Mode != "empirical" && oneBulkP0Mode != "theoretical" {
-			color.Red("Error: --one-bulk-p0 must be empirical or theoretical, got %q", oneBulkP0Mode)
-			os.Exit(1)
-		}
-		cmPerMb, _ := cmd.Flags().GetFloat64("cm-per-mb")
-		nullReps, _ := cmd.Flags().GetInt("null-reps")
-		noNullCache, _ := cmd.Flags().GetBool("no-null-cache")
-		if cmPerMb < 0 || nullReps < 20 {
-			color.Red("Error: --cm-per-mb must be ≥ 0 and --null-reps ≥ 20")
-			os.Exit(1)
-		}
-		refParent, _ := cmd.Flags().GetString("ref-parent")
-		refParent = strings.ToLower(strings.TrimSpace(refParent))
-		if refParent != "high" && refParent != "low" && refParent != "none" {
-			color.Red("Error: --ref-parent must be high, low or none, got %q", refParent)
-			os.Exit(1)
-		}
-		bulkSizes, _ := cmd.Flags().GetString("bulk-sizes")
-		windowSize, _ := cmd.Flags().GetInt64("window-size")
-		stepSize, _ := cmd.Flags().GetInt64("step-size")
-		population, _ := cmd.Flags().GetString("population")
-		if _, err := utils.ParsePopulation(population); err != nil {
-			color.Red("Error: --population: %v", err)
-			os.Exit(1)
-		}
-		brmAlpha, _ := cmd.Flags().GetFloat64("brm-alpha")
-		mergeDistance, _ := cmd.Flags().GetInt64("merge-distance")
-		minQTLMarkers, _ := cmd.Flags().GetInt("min-qtl-markers")
-		geneSpaceSpan, _ := cmd.Flags().GetBool("gene-space-span")
-		outputDir, _ := cmd.Flags().GetString("out")
-
-		lightFiltering, _ := cmd.Flags().GetBool("light-filtering")
-		minQD_SNP, _ := cmd.Flags().GetFloat64("min-QD-SNP")
-		minQUAL_SNP, _ := cmd.Flags().GetFloat64("min-QUAL-SNP")
-		minSOR_SNP, _ := cmd.Flags().GetFloat64("min-SOR-SNP")
-		minFS_SNP, _ := cmd.Flags().GetFloat64("min-FS-SNP")
-		minMQ_SNP, _ := cmd.Flags().GetFloat64("min-MQ-SNP")
-		minMQRank, _ := cmd.Flags().GetFloat64("min-MQRankSum-SNP")
-		minReadPosRank, _ := cmd.Flags().GetFloat64("min-ReadPosRankSum-SNP")
-
-		minQD_INDEL, _ := cmd.Flags().GetFloat64("min-QD-INDEL")
-		minQUAL_INDEL, _ := cmd.Flags().GetFloat64("min-QUAL-INDEL")
-		maxFS_INDEL, _ := cmd.Flags().GetFloat64("max-FS-INDEL")
-		minReadPosRank_INDEL, _ := cmd.Flags().GetFloat64("min-ReadPosRankSum-INDEL")
-		maxSOR_INDEL, _ := cmd.Flags().GetFloat64("max-SOR-INDEL")
-
-		snpEffDB, _ := cmd.Flags().GetString("snpEffDB")
-
-		merger, _ := cmd.Flags().GetString("merger")
-		caller, _ := cmd.Flags().GetString("caller")
-		noMerging, _ := cmd.Flags().GetBool("no-merging")
-		deepVariantVersion, _ := cmd.Flags().GetString("deepvariant-version")
-		modelType, _ := cmd.Flags().GetString("model-type")
-		verbose, _ := cmd.Flags().GetBool("verbose")
-		threads, _ := cmd.Flags().GetInt("threads")
-
-		bulksDepthLst := strings.Split(bulksDepth, ",")     //splitArg(bulksDepth)
-		bulkSizesLst := strings.Split(bulkSizes, ",")       //splitArg(bulkSizes)
-		parentsDepthLst := strings.Split(parentsDepth, ",") //splitArg(parentsDepth)
-
-		highBulkDepth := 0
-		lowBulkDepth := 0
-
-		highParentDepth := 0
-		lowParentDepth := 0
-
-		highBulkSize := 0
-		lowBulkSize := 0
-
-		winSize := 0
-
-		// ========================================== Get bulk depths =============================================== //
-		if len(bulksDepth) > 0 {
-			if len(bulksDepthLst) != 2 {
-				color.Red("bulksDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-
-			highBulkDepth, err = strconv.Atoi(bulksDepthLst[0])
-			if err != nil {
-				color.Red("bulksDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-			lowBulkDepth, err = strconv.Atoi(bulksDepthLst[1])
-			if err != nil {
-				color.Red("bulksDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
+	// Errors are reported once, by Execute, and are not usage errors.
+	SilenceUsage:  true,
+	SilenceErrors: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		flags := cmd.Flags()
+		if path, _ := flags.GetString("config"); path != "" {
+			if err := applyConfigFile(flags, path); err != nil {
+				return err
 			}
 		}
-
-		// =========================================== Get Parent Depths============================================= //
-
-		if len(parentsDepthLst) > 0 {
-			if len(parentsDepthLst) != 2 {
-				color.Red("parentsDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-
-			highParentDepth, err = strconv.Atoi(parentsDepthLst[0])
-			if err != nil {
-				color.Red("parentsDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-			lowParentDepth, err = strconv.Atoi(parentsDepthLst[1])
-			if err != nil {
-				color.Red("parentsDepth is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-
-		}
-
-		// ========================================== Get Bulk Sizes ================================================ //
-		if len(bulkSizesLst) > 0 {
-			if len(bulkSizesLst) != 2 {
-				color.Red("bulkSizes is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-			highBulkSize, err = strconv.Atoi(bulkSizesLst[0])
-			if err != nil {
-				color.Red("bulkSizes is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-			lowBulkSize, err = strconv.Atoi(bulkSizesLst[1])
-			if err != nil {
-				color.Red("bulkSizes is supposed to be in the form a,b (where a and b are integers)")
-				return
-			}
-
-		}
-
-		// ===================================== Get Max Depth caps (optional) ====================================== //
-		highBulkMaxDepth := 0
-		lowBulkMaxDepth := 0
-		highParentMaxDepth := 0
-		lowParentMaxDepth := 0
-
-		parsePair := func(name, raw string) (int, int, bool) {
-			if strings.TrimSpace(raw) == "" {
-				return 0, 0, true // empty = disabled
-			}
-			parts := strings.Split(raw, ",")
-			if len(parts) != 2 {
-				color.Red("%s is supposed to be in the form a,b (where a and b are integers)", name)
-				return 0, 0, false
-			}
-			a, errA := strconv.Atoi(strings.TrimSpace(parts[0]))
-			b, errB := strconv.Atoi(strings.TrimSpace(parts[1]))
-			if errA != nil || errB != nil {
-				color.Red("%s is supposed to be in the form a,b (where a and b are integers)", name)
-				return 0, 0, false
-			}
-			return a, b, true
-		}
-
-		var okPair bool
-		if highBulkMaxDepth, lowBulkMaxDepth, okPair = parsePair("bulks-max-depth", bulksMaxDepth); !okPair {
-			return
-		}
-		if highParentMaxDepth, lowParentMaxDepth, okPair = parsePair("parents-max-depth", parentsMaxDepth); !okPair {
-			return
-		}
-
-		// ============================================== window size ================================================//
-		winSize = int(windowSize)
-		step := int(stepSize)
-
-		qd_snp := minQD_SNP
-		qual_snp := minQUAL_SNP
-		sor_snp := minSOR_SNP
-		fs_snp := minFS_SNP
-		mq_snp := minMQ_SNP
-		mqRank_snp := minMQRank
-		readPosRank_snp := minReadPosRank
-
-		qd_indel := minQD_INDEL
-		qual_indel := minQUAL_INDEL
-		fs_indel := maxFS_INDEL
-		readPosRank_indel := minReadPosRank_INDEL
-		sor_indel := maxSOR_INDEL
-
-		// --------------------------------- Output dir --------------------------------------------------//
-
-		resultsDir, err := utils.CreateResultsDir(outputDir)
+		cfg, hf, err := configFromFlags(flags)
 		if err != nil {
-			fmt.Println("Error creating results directory:", err)
-			return
+			return err
 		}
-
-		hfConfig := utils.HardFilterConfig{
-			LightFilter:              lightFiltering,
-			SNP_QD_Min:               qd_snp,
-			SNP_QUAL_Min:             qual_snp,
-			SNP_SOR_Max:              sor_snp,
-			SNP_FS_Max:               fs_snp,
-			SNP_MQ_Min:               mq_snp,
-			SNP_MQRankSum_Min:        mqRank_snp,
-			SNP_ReadPosRankSum_Min:   readPosRank_snp,
-			INDEL_QD_Min:             qd_indel,
-			INDEL_QUAL_Min:           qual_indel,
-			INDEL_FS_Max:             fs_indel,
-			INDEL_ReadPosRankSum_Min: readPosRank_indel,
-			INDEL_SOR_Max:            sor_indel,
+		if cfg.OutputDir, err = utils.CreateResultsDir(cfg.OutputDir); err != nil {
+			return err
 		}
-
-		a_config := utils.AnalysisConfig{
-			VCF: vcfFile,
-
-			HighParFwdReads: hpFwdReads,
-			HighParRevReads: hpRevReads,
-			LowParFwdReads:  lpFwdReads,
-			LowParRevReads:  lpRevReads,
-
-			HighBulkFwdReads: hbFwdReads,
-			HighBulkRevReads: hbRevReads,
-			LowBulkFwdReads:  lbFwdReads,
-			LowBulkRevReads:  lbRevReads,
-
-			HighParBam:  hpBam,
-			LowParBam:   lpBam,
-			HighBulkBam: hbBam,
-			LowBulkBam:  lbBam,
-
-			Population:             population,
-			WindowSize:             winSize,
-			StepSize:               step,
-			BrmAlpha:               brmAlpha,
-			MergeDistance:          mergeDistance,
-			MinQTLMarkers:          minQTLMarkers,
-			GeneSpaceSpan:          geneSpaceSpan,
-			MinGQ:                  minGQ,
-			SplitMultiallelic:      !noSplitMultiallelic,
-			MinPooledMAF:           minPooledMAF,
-			RequireNonParentAllele: requireNonParent,
-			RefParent:              refParent,
-			OneBulkP0Mode:          oneBulkP0Mode,
-			CMPerMb:                cmPerMb,
-			NullReps:               nullReps,
-			NoNullCache:            noNullCache,
-			OutputDir:              resultsDir,
-
-			HighParentName:     highParentName,
-			HighParentDepth:    highParentDepth,
-			HighParentMaxDepth: highParentMaxDepth,
-
-			LowParentName:     lowParentName,
-			LowParentDepth:    lowParentDepth,
-			LowParentMaxDepth: lowParentMaxDepth,
-
-			HighBulkName:     highBulkName,
-			HighBulkDepth:    highBulkDepth,
-			HighBulkMaxDepth: highBulkMaxDepth,
-			HighBulkSize:     highBulkSize,
-
-			LowBulkName:     lowBulkName,
-			LowBulkDepth:    lowBulkDepth,
-			LowBulkMaxDepth: lowBulkMaxDepth,
-			LowBulkSize:     lowBulkSize,
-
-			SnpEffDB: snpEffDB,
-			Ref:      ref,
-			Protein:  protein,
-			Gff:      gff,
-			Cds:      cds,
-			GeneDesc: geneDescriptions,
-			Prg:      prg,
-
-			Caller:             caller,
-			Merger:             merger,
-			NoMerging:          noMerging,
-			DeepVariantVersion: deepVariantVersion,
-			ModelType:          modelType,
-			Verbose:            verbose,
-			Threads:            threads,
-		}
-
-		err = run.Run(&a_config, hfConfig)
-		if err != nil {
-			color.Red("Error: %v", err)
-			os.Exit(1)
-		}
-
+		return run.Run(&cfg, hf)
 	},
 }
 
-func Execute() {
-	err := rootCmd.Execute()
+// Config-file keys that are not flag names. The template's sample keys fill
+// one side of a pair flag; *Reads keys take "fwd rev [sample name]".
+var (
+	configAliases = map[string]string{
+		"Reference": "reference",
+		"VCF":       "variant",
+		"OutputDir": "out",
+		"proteins":  "protein",
+	}
+	configPairKeys = map[string]struct {
+		flag string
+		side int
+	}{
+		"HighParentBam": {"parents-bams", 0}, "LowParentBam": {"parents-bams", 1},
+		"HighBulkBam": {"bulks-bams", 0}, "LowBulkBam": {"bulks-bams", 1},
+		"HighParent": {"parents", 0}, "LowParent": {"parents", 1},
+		"HighBulk": {"bulks", 0}, "LowBulk": {"bulks", 1},
+	}
+	configReadsKeys = map[string]struct {
+		reads, names string
+		side         int
+	}{
+		"HighParentReads": {"hp-reads", "parents", 0}, "LowParentReads": {"lp-reads", "parents", 1},
+		"HighBulkReads": {"hb-reads", "bulks", 0}, "LowBulkReads": {"lb-reads", "bulks", 1},
+	}
+)
+
+// applyConfigFile sets flags from a config file (CreateTemplate). Each line is
+// "key: value": key is a flag's long name (bulk-sizes, population, …) or one
+// of the template's sample keys (HighParentBam, LowBulkReads, …). Blank lines,
+// # comments and unfilled <placeholder> values are ignored. A flag given on the
+// command line overrides the file.
+func applyConfigFile(flags *pflag.FlagSet, path string) error {
+	f, err := os.Open(path)
 	if err != nil {
+		return fmt.Errorf("--config: %w", err)
+	}
+	defer f.Close()
+
+	values := map[string]string{} // flag → value
+	pairs := map[string]*[2]string{}
+	setPair := func(flag string, side int, v string) {
+		if pairs[flag] == nil {
+			pairs[flag] = &[2]string{}
+		}
+		pairs[flag][side] = v
+	}
+	sc := bufio.NewScanner(f)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return fmt.Errorf("--config %s:%d: expected \"key: value\", got %q", path, n, line)
+		}
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if value == "" || strings.HasPrefix(value, "<") && strings.HasSuffix(value, ">") {
+			continue
+		}
+		if p, ok := configPairKeys[key]; ok {
+			setPair(p.flag, p.side, value)
+			continue
+		}
+		if r, ok := configReadsKeys[key]; ok {
+			fs := strings.Fields(value)
+			if len(fs) != 2 && len(fs) != 3 {
+				return fmt.Errorf("--config %s:%d: %s wants \"fwd.fq rev.fq [sample name]\", got %q", path, n, key, value)
+			}
+			values[r.reads] = fs[0] + "," + fs[1]
+			if len(fs) == 3 {
+				setPair(r.names, r.side, fs[2])
+			}
+			continue
+		}
+		if a, ok := configAliases[key]; ok {
+			key = a
+		}
+		if key == "config" || flags.Lookup(key) == nil {
+			return fmt.Errorf("--config %s:%d: unknown key %q", path, n, key)
+		}
+		values[key] = value
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("--config %s: %w", path, err)
+	}
+	for flag, p := range pairs {
+		if _, ok := values[flag]; ok {
+			return fmt.Errorf("--config %s: %s is given both directly and by its per-sample keys", path, flag)
+		}
+		values[flag] = p[0] + "," + p[1]
+	}
+	for flag, v := range values {
+		if flags.Changed(flag) {
+			continue // the command line wins
+		}
+		if err := flags.Set(flag, v); err != nil {
+			return fmt.Errorf("--config %s: %s: %w", path, flag, err)
+		}
+	}
+	return nil
+}
+
+// configFromFlags builds the run configuration from parsed flags. OutputDir is
+// the --out value; the caller creates the results directory under it.
+func configFromFlags(flags *pflag.FlagSet) (utils.AnalysisConfig, utils.HardFilterConfig, error) {
+	str := func(name string) string { v, _ := flags.GetString(name); return v }
+	num := func(name string) float64 { v, _ := flags.GetFloat64(name); return v }
+	boolean := func(name string) bool { v, _ := flags.GetBool(name); return v }
+	integer := func(name string) int { v, _ := flags.GetInt(name); return v }
+	fail := func(format string, a ...any) (utils.AnalysisConfig, utils.HardFilterConfig, error) {
+		return utils.AnalysisConfig{}, utils.HardFilterConfig{}, fmt.Errorf(format, a...)
+	}
+
+	pathPair := func(name string) (string, string) {
+		a, b, _ := strings.Cut(str(name), ",")
+		return strings.TrimSpace(a), strings.TrimSpace(b)
+	}
+	hpBam, lpBam := pathPair("parents-bams")
+	hbBam, lbBam := pathPair("bulks-bams")
+	hpFwd, hpRev := pathPair("hp-reads")
+	lpFwd, lpRev := pathPair("lp-reads")
+	hbFwd, hbRev := pathPair("hb-reads")
+	lbFwd, lbRev := pathPair("lb-reads")
+
+	highParent, lowParent, err := parseSamplePair(str("parents"))
+	if err != nil {
+		return fail("--parents: %v", err)
+	}
+	highBulk, lowBulk, err := parseSamplePair(str("bulks"))
+	if err != nil {
+		return fail("--bulks: %v", err)
+	}
+
+	var ints [5][2]int
+	for i, f := range []struct {
+		name     string
+		optional bool
+	}{{"bulks-depth", false}, {"parents-depth", false}, {"bulk-sizes", false}, {"bulks-max-depth", true}, {"parents-max-depth", true}} {
+		if ints[i][0], ints[i][1], err = parseIntPair(str(f.name), f.optional); err != nil {
+			return fail("--%s: %v", f.name, err)
+		}
+	}
+	bulksDepth, parentsDepth, bulkSizes, bulksMax, parentsMax := ints[0], ints[1], ints[2], ints[3], ints[4]
+
+	oneBulkP0 := strings.ToLower(strings.TrimSpace(str("one-bulk-p0")))
+	if oneBulkP0 != "empirical" && oneBulkP0 != "theoretical" {
+		return fail("--one-bulk-p0 must be empirical or theoretical, got %q", oneBulkP0)
+	}
+	cmPerMb, nullReps := num("cm-per-mb"), integer("null-reps")
+	if cmPerMb < 0 || nullReps < 20 {
+		return fail("--cm-per-mb must be ≥ 0 and --null-reps ≥ 20")
+	}
+	refParent := strings.ToLower(strings.TrimSpace(str("ref-parent")))
+	if refParent != "high" && refParent != "low" && refParent != "none" {
+		return fail("--ref-parent must be high, low or none, got %q", refParent)
+	}
+	population := str("population")
+	if _, err := utils.ParsePopulation(population); err != nil {
+		return fail("--population: %v", err)
+	}
+	if mc := num("min-concordance"); mc <= 0 || mc > 1 {
+		return fail("--min-concordance must be in (0, 1], got %v", mc)
+	}
+	if t := str("trait"); t != "" {
+		if _, err := genespace.GetProfile(t); err != nil {
+			return fail("--trait: %v", err)
+		}
+	}
+	windowSize, _ := flags.GetInt64("window-size")
+	stepSize, _ := flags.GetInt64("step-size")
+	mergeDistance, _ := flags.GetInt64("merge-distance")
+
+	// --min-SOR-SNP and --min-FS-SNP were misnamed maxima; the new names win.
+	maxSnp := func(name, old string) float64 {
+		if flags.Changed(old) && !flags.Changed(name) {
+			return num(old)
+		}
+		return num(name)
+	}
+	hf := utils.HardFilterConfig{
+		LightFilter:              boolean("light-filtering"),
+		SNP_QD_Min:               num("min-QD-SNP"),
+		SNP_QUAL_Min:             num("min-QUAL-SNP"),
+		SNP_SOR_Max:              maxSnp("max-SOR-SNP", "min-SOR-SNP"),
+		SNP_FS_Max:               maxSnp("max-FS-SNP", "min-FS-SNP"),
+		SNP_MQ_Min:               num("min-MQ-SNP"),
+		SNP_MQRankSum_Min:        num("min-MQRankSum-SNP"),
+		SNP_ReadPosRankSum_Min:   num("min-ReadPosRankSum-SNP"),
+		INDEL_QD_Min:             num("min-QD-INDEL"),
+		INDEL_QUAL_Min:           num("min-QUAL-INDEL"),
+		INDEL_FS_Max:             num("max-FS-INDEL"),
+		INDEL_ReadPosRankSum_Min: num("min-ReadPosRankSum-INDEL"),
+		INDEL_SOR_Max:            num("max-SOR-INDEL"),
+	}
+
+	cfg := utils.AnalysisConfig{
+		VCF: str("variant"),
+
+		HighParFwdReads: hpFwd, HighParRevReads: hpRev,
+		LowParFwdReads: lpFwd, LowParRevReads: lpRev,
+		HighBulkFwdReads: hbFwd, HighBulkRevReads: hbRev,
+		LowBulkFwdReads: lbFwd, LowBulkRevReads: lbRev,
+
+		HighParBam: hpBam, LowParBam: lpBam,
+		HighBulkBam: hbBam, LowBulkBam: lbBam,
+
+		Population:             population,
+		WindowSize:             int(windowSize),
+		StepSize:               int(stepSize),
+		BrmAlpha:               num("brm-alpha"),
+		MergeDistance:          mergeDistance,
+		MinQTLMarkers:          integer("min-qtl-markers"),
+		GeneSpaceSpan:          boolean("gene-space-span"),
+		MinGQ:                  integer("min-GQ"),
+		SplitMultiallelic:      !boolean("no-split-multiallelic"),
+		MinPooledMAF:           num("min-pooled-maf"),
+		RequireNonParentAllele: boolean("require-nonparent-allele"),
+		AllowMissingBulkGT:     boolean("allow-missing-bulk-gt"),
+		RefParent:              refParent,
+		OneBulkP0Mode:          oneBulkP0,
+		CMPerMb:                cmPerMb,
+		NullReps:               nullReps,
+		NoNullCache:            boolean("no-null-cache"),
+		OutputDir:              str("out"),
+
+		HighParentName: highParent, HighParentDepth: parentsDepth[0], HighParentMaxDepth: parentsMax[0],
+		LowParentName: lowParent, LowParentDepth: parentsDepth[1], LowParentMaxDepth: parentsMax[1],
+		HighBulkName: highBulk, HighBulkDepth: bulksDepth[0], HighBulkMaxDepth: bulksMax[0], HighBulkSize: bulkSizes[0],
+		LowBulkName: lowBulk, LowBulkDepth: bulksDepth[1], LowBulkMaxDepth: bulksMax[1], LowBulkSize: bulkSizes[1],
+
+		SnpEffDB:       str("snpEffDB"),
+		Ref:            str("reference"),
+		Protein:        str("protein"),
+		Gff:            str("gff"),
+		Cds:            str("cds"),
+		GeneDesc:       str("gene-descriptions"),
+		Prg:            str("prg"),
+		Trait:          str("trait"),
+		MinConcordance: num("min-concordance"),
+
+		Caller:             str("caller"),
+		Merger:             str("merger"),
+		DeepVariantVersion: str("deepvariant-version"),
+		ModelType:          str("model-type"),
+		Verbose:            boolean("verbose"),
+		Threads:            integer("threads"),
+	}
+	return cfg, hf, nil
+}
+
+// parseIntPair parses "a,b" integers; empty is (0, 0) when optional.
+func parseIntPair(raw string, optional bool) (int, int, error) {
+	if strings.TrimSpace(raw) == "" && optional {
+		return 0, 0, nil
+	}
+	a, b, ok := strings.Cut(raw, ",")
+	x, errA := strconv.Atoi(strings.TrimSpace(a))
+	y, errB := strconv.Atoi(strings.TrimSpace(b))
+	if !ok || errA != nil || errB != nil {
+		return 0, 0, fmt.Errorf("want a,b (two integers), got %q", raw)
+	}
+	return x, y, nil
+}
+
+func parseSamplePair(raw string) (string, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", nil
+	}
+	if strings.EqualFold(trimmed, "none") {
+		return "None", "None", nil
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("expected two comma-separated names (e.g. high,low or None,low) or None, got %q", raw)
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
+}
+
+func Execute() {
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, color.RedString("Error: %v", err))
 		os.Exit(1)
 	}
 }
 
 func init() {
+	addRootFlags(rootCmd.Flags())
+}
+
+// addRootFlags defines the root command's flags on fs.
+func addRootFlags(fs *pflag.FlagSet) {
 	// ---------------------------------------- Input files ----------------------------------------------------- //
-	rootCmd.Flags().StringP("config", "c", "", "Config file path")
-	rootCmd.Flags().StringP("variant", "V", "", "Variant File")
-	rootCmd.Flags().StringP("parents", "P", ",", "parent names (hp,lp)")
-	rootCmd.Flags().StringP("bulks", "B", ",", "bulk names (hb,lb)")
-	rootCmd.Flags().String("parents-bams", ",", "parent bam files (hp,lp)")
-	rootCmd.Flags().String("bulks-bams", ",", "bulk bam files (hb,lb)")
-	rootCmd.Flags().String("hp-reads", ",", "high parent reads (fwd,rev)")
-	rootCmd.Flags().String("lp-reads", ",", "low parent reads (fwd,rev)")
-	rootCmd.Flags().String("hb-reads", ",", "high bulk reads (fwd,rev)")
-	rootCmd.Flags().String("lb-reads", ",", "low bulk reads (fwd,rev)")
+	fs.StringP("config", "c", "", "Config file of \"flag-name: value\" lines (see CreateTemplate); command-line flags override it")
+	fs.StringP("variant", "V", "", "Variant File")
+	fs.StringP("parents", "P", ",", "parent names (hp,lp; use None to skip, e.g. None,lp or None)")
+	fs.StringP("bulks", "B", ",", "bulk names (hb,lb; use None to skip, e.g. hb,None)")
+	fs.String("parents-bams", ",", "parent bam files (hp,lp)")
+	fs.String("bulks-bams", ",", "bulk bam files (hb,lb)")
+	fs.String("hp-reads", ",", "high parent reads (fwd,rev)")
+	fs.String("lp-reads", ",", "low parent reads (fwd,rev)")
+	fs.String("hb-reads", ",", "high bulk reads (fwd,rev)")
+	fs.String("lb-reads", ",", "low bulk reads (fwd,rev)")
 
 	// ================================================ Parameters ================================================== //
 	// -------------------------------------------------- Inputs ---------------------------------------------------- //
-	rootCmd.Flags().StringP("parents-depth", "p", "5,5", "Parents min depth (hp,lp)")
-	rootCmd.Flags().StringP("bulks-depth", "b", "40,40", "Bulks min depth (hb,lb)")
-	rootCmd.Flags().StringP("bulk-sizes", "S", "20,20", "Bulk sizes (hb,lb)")
-	rootCmd.Flags().String("bulks-max-depth", "", "Bulks max-depth cap hb,lb to drop coverage outliers (empty = disabled)")
-	rootCmd.Flags().String("parents-max-depth", "", "Parents max-depth cap hp,lp to drop coverage outliers (empty = disabled)")
-	rootCmd.Flags().Int("min-GQ", 0, "Minimum genotype quality (GQ) for PARENT samples; 0 = disabled, applied only when GQ present (not applied to bulks, to avoid AF-correlated bias)")
-	rootCmd.Flags().Bool("no-split-multiallelic", false, "Do not decompose multi-allelic records into biallelic records before filtering")
-	rootCmd.Flags().Bool("require-nonparent-allele", false, "One parent + one bulk modes: drop sites where the bulk has <2 reads of the allele the parent does not carry (removes non-segregating sites, but also QTL markers where the bulk is fixed for the parent's allele)")
-	rootCmd.Flags().Float64("cm-per-mb", 0, "Recombination rate for the HMM LOD, in cM per Mb. 0 = assume 1 Morgan (one crossover per meiosis) over each chromosome")
-	rootCmd.Flags().Int("null-reps", 200, "Number of simulated no-QTL genomes for the genome-wide thresholds (HMM LOD, BRM, DsiGconsensusZ, smoothed tracks)")
-	rootCmd.Flags().Bool("no-null-cache", false, "Recompute the genome-wide null instead of reusing the one cached by an earlier run on the same data and settings")
-	rootCmd.Flags().String("one-bulk-p0", "empirical", "One-bulk modes: null allele frequency of the high-parent allele. empirical = genome-wide median per polarity (absorbs reference mapping bias); theoretical = the population's expected value")
-	rootCmd.Flags().String("ref-parent", "none", "Bulks-only (2b) mode: which parent the reference genome is (high, low or none). high/low fixes allele polarity so ΔSI is signed; none (unknown, or the reference is not a parent) makes 2b use |ΔSI|. Use high/low only if the reference is that parent or the same inbred line. Ignored when a parent sample is given")
-	rootCmd.Flags().Float64("min-pooled-maf", -1, "Segregation floor for 2b/hp2b/lp2b: minimum pooled minor allele frequency of the two bulks (-1 = auto: 0.4 x expected minor AF, 0.2 for F2; 0 = off)")
+	fs.StringP("parents-depth", "p", "5,5", "Parents min depth (hp,lp)")
+	fs.StringP("bulks-depth", "b", "40,40", "Bulks min depth (hb,lb)")
+	fs.StringP("bulk-sizes", "S", "20,20", "Bulk sizes (hb,lb)")
+	fs.String("bulks-max-depth", "", "Bulks max-depth cap hb,lb to drop coverage outliers (empty = disabled)")
+	fs.String("parents-max-depth", "", "Parents max-depth cap hp,lp to drop coverage outliers (empty = disabled)")
+	fs.Int("min-GQ", 0, "Minimum genotype quality (GQ) for PARENT samples; 0 = disabled, applied only when GQ present (not applied to bulks, to avoid AF-correlated bias)")
+	fs.Bool("no-split-multiallelic", false, "Do not decompose multi-allelic records into biallelic records before filtering")
+	fs.Bool("require-nonparent-allele", false, "One parent + one bulk modes: drop sites where the bulk has <2 reads of the allele the parent does not carry (removes non-segregating sites, but also QTL markers where the bulk is fixed for the parent's allele)")
+	fs.Bool("allow-missing-bulk-gt", false, "Allow bulk samples with missing GT (./.) when AD is usable and PL is not all-zero (0,0,0), for VCFs without PL/GQ; bulks with informative PL or GQ>0 are rescued automatically")
+	fs.Float64("cm-per-mb", 0, "Recombination rate for the HMM LOD, in cM per Mb. 0 = assume 1 Morgan (one crossover per meiosis) over each chromosome")
+	fs.Int("null-reps", 200, "Number of simulated no-QTL genomes for the genome-wide thresholds (HMM LOD, BRM, DsiGconsensusZ, smoothed tracks)")
+	fs.Bool("no-null-cache", false, "Recompute the genome-wide null instead of reusing the one cached by an earlier run on the same data and settings")
+	fs.String("one-bulk-p0", "empirical", "One-bulk modes: null allele frequency of the high-parent allele. empirical = genome-wide median per polarity (absorbs reference mapping bias); theoretical = the population's expected value")
+	fs.String("ref-parent", "none", "Bulks-only (2b) mode: which parent the reference genome is (high, low or none). high/low fixes allele polarity so ΔSI is signed; none (unknown, or the reference is not a parent) makes 2b use |ΔSI|. Use high/low only if the reference is that parent or the same inbred line. Ignored when a parent sample is given")
+	fs.Float64("min-pooled-maf", -1, "Segregation floor for 2b/hp2b/lp2b: minimum pooled minor allele frequency of the two bulks (-1 = auto: 0.4 x expected minor AF, 0.2 for F2; 0 = off)")
 
 	// ------------------------------------------------- Smoothing -------------------------------------------------- //
-	rootCmd.Flags().Int64P("window-size", "w", 2000000, "Window Size")
-	rootCmd.Flags().Int64P("step-size", "s", 100000, "Smoothing grid spacing (bp) on dense chromosomes: kernels are evaluated on this grid and interpolated to markers; capped at window/40 (σ/20)")
-	rootCmd.Flags().Int64("min-qtl-width", 0, "Ignored: width follows from smoothing; use --min-qtl-markers")
-	_ = rootCmd.Flags().MarkDeprecated("min-qtl-width", "region width follows from smoothing; use --min-qtl-markers")
-	rootCmd.Flags().Int64("merge-distance", 0, "Maximum gap in bp to merge same-direction QTL support (0 uses smoothing sigma)")
-	rootCmd.Flags().Int("min-qtl-markers", 5, "Minimum significant markers supporting a QTL")
+	fs.Int64P("window-size", "w", 2000000, "Window Size")
+	fs.Int64P("step-size", "s", 100000, "Smoothing grid spacing (bp) on dense chromosomes: kernels are evaluated on this grid and interpolated to markers; capped at window/40 (σ/20)")
+	fs.Int64("min-qtl-width", 0, "Ignored: width follows from smoothing; use --min-qtl-markers")
+	_ = fs.MarkDeprecated("min-qtl-width", "region width follows from smoothing; use --min-qtl-markers")
+	fs.Int64("merge-distance", 0, "Maximum gap in bp to merge same-direction QTL support (0 uses smoothing sigma)")
+	fs.Int("min-qtl-markers", 5, "Minimum significant markers supporting a QTL")
 
 	// ------------------------------------------------- Threshold -------------------------------------------------- //
-	rootCmd.Flags().Float64("brm-alpha", 0.01, "BRM genome-wide significance level (also its level in the final QTL overlap with the HMM LOD and DsiGconsensusZ p99)")
-	rootCmd.Flags().StringP("population", "m", "F2", "Population type (F2, F3, RIL, BC1H, BC1L, BC2H, BC2L, ...)")
-	rootCmd.Flags().Int("rep", 1000, "Ignored: thresholds come from the genome-wide null (--null-reps)")
-	_ = rootCmd.Flags().MarkDeprecated("rep", "thresholds now come from the genome-wide null simulation; use --null-reps")
+	fs.Float64("brm-alpha", 0.01, "BRM genome-wide significance level (also its level in the final QTL overlap with the HMM LOD and DsiGconsensusZ p99)")
+	fs.StringP("population", "m", "F2", "Population type (F2, F3, F4, RIL, BCnH, BCnL, BCnF2H, BCnF2L, e.g. BC1H)")
+	fs.Int("rep", 1000, "Ignored: thresholds come from the genome-wide null (--null-reps)")
+	_ = fs.MarkDeprecated("rep", "thresholds now come from the genome-wide null simulation; use --null-reps")
 
 	// ----------------------------------------------- Filtering ---------------------------------------------------- //
-	rootCmd.Flags().Bool("light-filtering", false, "Enable light filtering")
-	rootCmd.Flags().Float64("min-QD-SNP", 2.0, "QualByDepth SNPs") // SNP_QD_Min             float64 // default 2.0   – QualByDepth
-	rootCmd.Flags().Float64("min-QUAL-SNP", 30.0, "Variant quality SNPs")
-	rootCmd.Flags().Float64("min-SOR-SNP", 3.0, "StrandOddsRatio SNPs")
-	rootCmd.Flags().Float64("min-FS-SNP", 60.0, "FisherStrand SNPs")
-	rootCmd.Flags().Float64("min-MQ-SNP", 40.0, "RMSMappingQuality SNPs")
-	rootCmd.Flags().Float64("min-MQRankSum-SNP", -12.5, "MappingQualityRank SNPs")
-	rootCmd.Flags().Float64("min-ReadPosRankSum-SNP", -8.0, "ReadPosRank SNPs")
+	fs.Bool("light-filtering", false, "Enable light filtering")
+	fs.Float64("min-QD-SNP", 2.0, "QualByDepth SNPs")
+	fs.Float64("min-QUAL-SNP", 30.0, "Variant quality SNPs")
+	fs.Float64("max-SOR-SNP", 3.0, "Maximum StrandOddsRatio SNPs")
+	fs.Float64("max-FS-SNP", 60.0, "Maximum FisherStrand SNPs")
+	fs.Float64("min-SOR-SNP", 3.0, "Deprecated: use --max-SOR-SNP")
+	fs.Float64("min-FS-SNP", 60.0, "Deprecated: use --max-FS-SNP")
+	_ = fs.MarkDeprecated("min-SOR-SNP", "it is a maximum; use --max-SOR-SNP")
+	_ = fs.MarkDeprecated("min-FS-SNP", "it is a maximum; use --max-FS-SNP")
+	fs.Float64("min-MQ-SNP", 40.0, "RMSMappingQuality SNPs")
+	fs.Float64("min-MQRankSum-SNP", -12.5, "MappingQualityRank SNPs")
+	fs.Float64("min-ReadPosRankSum-SNP", -8.0, "ReadPosRank SNPs")
 
-	rootCmd.Flags().Float64("min-QD-INDEL", 2.0, "QualByDepth INDELs")               // INDEL_QD_Min             float64 // default 2.0   – QualByDepth
-	rootCmd.Flags().Float64("min-QUAL-INDEL", 30.0, "Variant quality INDELs")        //INDEL_QUAL_Min           float64 // default 30.0  – variant quality score
-	rootCmd.Flags().Float64("max-FS-INDEL", 200.0, "FisherStrand INDELs")            //INDEL_FS_Max             float64 // default 200.0 – FisherStrand
-	rootCmd.Flags().Float64("min-ReadPosRankSum-INDEL", -20.0, "ReadPosRank INDELs") //INDEL_ReadPosRankSum_Min float64 // default -20.0 – ReadPosRankSumTest
-	rootCmd.Flags().Float64("max-SOR-INDEL", 10.0, "StrandOddsRatio INDELs")
+	fs.Float64("min-QD-INDEL", 2.0, "QualByDepth INDELs")
+	fs.Float64("min-QUAL-INDEL", 30.0, "Variant quality INDELs")
+	fs.Float64("max-FS-INDEL", 200.0, "FisherStrand INDELs")
+	fs.Float64("min-ReadPosRankSum-INDEL", -20.0, "ReadPosRank INDELs")
+	fs.Float64("max-SOR-INDEL", 10.0, "StrandOddsRatio INDELs")
 
 	// ------------------------------------- Gene space analysis --------------------------------------------------- //
 
-	rootCmd.Flags().String("snpEffDB", "", "snpEff database")
-	rootCmd.Flags().String("gff", "", "gff3 file path")
-	rootCmd.Flags().Bool("gene-space-span", false, "Gene space analysis on the final QTLs' span (union of HMM LOD, BRM and DsiGconsensusZ regions) instead of their consensus core")
-	rootCmd.Flags().String("cds", "", "cds file path")
-	rootCmd.Flags().StringP("reference", "r", "", "reference file path")
-	rootCmd.Flags().String("protein", "", "protein fasta path")
-	rootCmd.Flags().String("gene-descriptions", "", "gene descriptions file path")
-	rootCmd.Flags().String("prg", "", "prg blast file path ")
+	fs.String("snpEffDB", "", "snpEff database")
+	fs.String("gff", "", "gff3 file path")
+	fs.Bool("gene-space-span", false, "Gene space analysis on the final QTLs' span (union of HMM LOD, BRM and DsiGconsensusZ regions) instead of their consensus core")
+	fs.String("trait", "", "Gene space: trait profile for description scoring ("+strings.Join(genespace.ProfileNames(), ", ")+"; empty = "+genespace.DefaultProfile+")")
+	fs.Float64("min-concordance", 0.9, "Gene space: minimum concordance for a variant to count as tracking the QTL (posterior P(variant tracks the bulk signal))")
+	fs.String("cds", "", "cds file path")
+	fs.StringP("reference", "r", "", "reference file path")
+	fs.String("protein", "", "protein fasta path")
+	fs.String("gene-descriptions", "", "gene descriptions file path")
+	fs.String("prg", "", "prg blast file path ")
 
 	// ------------------------------------------- OutDir ----------------------------------------------------------- //
-	rootCmd.Flags().StringP("out", "o", ".", "Output directory")
+	fs.StringP("out", "o", ".", "Output directory")
 
 	// ------------------------------------------ Variant Calling --------------------------------------------------- //
-	rootCmd.Flags().String("caller", "deepvariant", "Variant caller to use. Options: gatk or deepvariant")
-	rootCmd.Flags().String("merger", "glnexus", "GVCF merger to use. Options: gatk or glnexus")
-	rootCmd.Flags().Bool("no-merging", false, "do not merge gvcfs.")
-	rootCmd.Flags().String("deepvariant-version", "1.10.0", "DeepVariant version")
-	rootCmd.Flags().String("model-type", "WGS", "DeepVariant Model Type: WGS,WES,PACBIO,ONT_R104,HYBRID_PACBIO_ILLUMINA")
-	rootCmd.Flags().BoolP("verbose", "v", false, "Verbose")
+	fs.String("caller", "deepvariant", "Variant caller to use. Options: gatk or deepvariant")
+	fs.String("merger", "glnexus", "GVCF merger to use. Options: gatk or glnexus")
+	fs.String("deepvariant-version", "1.10.0", "DeepVariant version")
+	fs.String("model-type", "WGS", "DeepVariant Model Type: WGS,WES,PACBIO,ONT_R104,HYBRID_PACBIO_ILLUMINA")
+	fs.BoolP("verbose", "v", false, "Verbose")
 
-	rootCmd.Flags().IntP("threads", "t", 4, "Number of threads")
-
+	fs.IntP("threads", "t", 4, "Number of threads")
 }

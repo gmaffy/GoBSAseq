@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -704,5 +706,294 @@ func TestParentSanityNoFalseWarningOnValidCross(t *testing.T) {
 	}
 	if strings.Contains(out, "WARNING:") {
 		t.Fatalf("unexpected WARNING on valid cross:\n%s", out)
+	}
+}
+
+// Edge case 1: upstream diploid GQ masking (e.g. GATK --set-filtered-genotype-to-no-call)
+// wipes pooled bulk GT to ./. while leaving informative PL and/or GQ > 0 intact.
+// Those skewed-AF bulk calls must be rescued automatically, while GATK uncalled
+// PL=0,0,0 artifacts and missing-GT parents must remain rejected.
+func TestMissingBulkGTRescueAndPLGate(t *testing.T) {
+	// 1) Informative PL (e.g. GQ<20-masked skewed bulk) rescues ./. automatically.
+	gqMaskedPL := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ:PL",
+		"0/0:20,0:20:60:0,60,600", "1/1:0,20:20:60:600,60,0",
+		"./.:70,12:82:15:300,0,1800", "0/1:30,30:60:99:900,0,900")
+	if out := run(t, gqMaskedPL, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 1 {
+		t.Fatalf("GQ-masked bulk with informative PL was wrongly dropped")
+	}
+
+	// 2) Tied diploid 0/0 vs 0/1 in a pooled bulk (GQ=0, PL=0,0,1800) has informative PL -> rescued.
+	tiedBulkPL := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ:PL",
+		"0/0:20,0:20:60:0,60,600", "1/1:0,20:20:60:600,60,0",
+		"./.:70,12:82:0:0,0,1800", "0/1:30,30:60:99:900,0,900")
+	if out := run(t, tiedBulkPL, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 1 {
+		t.Fatalf("tied-diploid pooled bulk with PL=0,0,1800 was wrongly dropped")
+	}
+
+	// 3) GQ-masked bulk on a VCF with PL stripped (GQ > 0) -> rescued automatically.
+	gqMaskedNoPL := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ",
+		"0/0:20,0:20:60", "1/1:0,20:20:60",
+		"./.:70,12:82:15", "0/1:30,30:60:99")
+	if out := run(t, gqMaskedNoPL, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 1 {
+		t.Fatalf("GQ-masked bulk with GQ=15 (no PL) was wrongly dropped")
+	}
+
+	// 4) GATK uncalled PL=0,0,0 artifact MUST always be rejected (even with AllowMissingBulkGT).
+	gatkZeroPL := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ:PL",
+		"0/0:20,0:20:60:0,60,600", "1/1:0,20:20:60:600,60,0",
+		"./.:61,0:61:0:0,0,0", "0/1:30,30:60:99:900,0,900")
+	if out := run(t, gatkZeroPL, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+		t.Fatalf("GATK PL=0,0,0 bulk leaked through default filter")
+	}
+	allowCfg := parentsCfg()
+	allowCfg.AllowMissingBulkGT = true
+	if out := run(t, gatkZeroPL, allowCfg, gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+		t.Fatalf("GATK PL=0,0,0 bulk leaked even with AllowMissingBulkGT")
+	}
+
+	// 5) Missing-GT bulk with no PL and no GQ: rejected by default, rescued by AllowMissingBulkGT.
+	noPLNoGQ := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP",
+		"0/0:20,0:20", "1/1:0,20:20", "./.:25,15:40", "0/1:20,20:40")
+	if out := run(t, noPLNoGQ, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+		t.Fatalf("no-PL/no-GQ missing-GT bulk passed without AllowMissingBulkGT")
+	}
+	if out := run(t, noPLNoGQ, allowCfg, gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 1 {
+		t.Fatalf("AllowMissingBulkGT failed to rescue no-PL/no-GQ missing-GT bulk")
+	}
+
+	// 6) Parents with ./. MUST ALWAYS be rejected, even with informative PL, GQ > 0, and AllowMissingBulkGT.
+	missingParent := header("hp", "lp", "hb", "lb") + rec("chr1", 100, "A", "T", "60", "PASS", ".", "GT:AD:DP:GQ:PL",
+		"./.:20,0:20:15:0,15,600", "1/1:0,20:20:60:600,60,0",
+		"0/1:30,30:60:99:900,0,900", "0/1:30,30:60:99:900,0,900")
+	if out := run(t, missingParent, allowCfg, gatk(), "2p2b", []int{0, 1, 2, 3}); len(out.sites) != 0 {
+		t.Fatalf("missing-GT parent was wrongly rescued")
+	}
+}
+
+// Edge case 2: ExtractCandidateVCF preserves site-quality-passing polymorphic
+// causal variants inside QTL regions even when strict BSA-marker filters drop
+// them (missing bulk GT without PL/GQ, low parent depth, fixed QTL below
+// pooled MAF), while still skipping out-of-region, low-quality, cohort-only
+// 0/0, and PL=0,0,0 uncalled artifacts.
+func TestExtractCandidateVCF(t *testing.T) {
+	vcf := header("hp", "lp", "hb", "lb") +
+		// pos 50: outside QTL region [100, 300] -> skipped
+		rec("chr1", 50, "A", "T", "60", "PASS", "QD=20", "GT:AD:DP:GQ:PL",
+			"0/0:20,0:20:60:0,60,600", "1/1:0,20:20:60:600,60,0", "0/1:30,30:60:99:900,0,900", "0/1:30,30:60:99:900,0,900") +
+		// pos 98, 4-bp deletion overlapping left boundary 100 -> KEPT
+		rec("chr1", 98, "ACGT", "A", "60", "PASS", "QD=20", "GT:AD:DP",
+			"./.:2,0:2", "1/1:0,3:3", "./.:0,35:35", "0/0:40,0:40") +
+		// pos 150: causal variant where bulk has ./. (no PL/GQ) & parent depth is below -p 5 -> KEPT
+		rec("chr1", 150, "G", "A", "60", "PASS", "QD=20", "GT:AD:DP",
+			"0/0:2,0:2", "./.:0,2:2", "./.:0,40:40", "1/1:0,40:40") +
+		// pos 200: GATK hard-filter FAIL (QD=1.0) -> skipped
+		rec("chr1", 200, "A", "T", "60", "PASS", "QD=1.0", "GT:AD:DP",
+			"0/0:20,0:20", "1/1:0,20:20", "0/1:30,30:60", "0/1:30,30:60") +
+		// pos 220: cohort-only 0/0 across all kept samples -> skipped
+		rec("chr1", 220, "C", "G", "60", "PASS", "QD=20", "GT:AD:DP",
+			"0/0:20,0:20", "0/0:20,0:20", "0/0:40,0:40", "0/0:40,0:40") +
+		// pos 250: PL=0,0,0 uncalled artifact in both bulks & 0/0 parents -> skipped
+		rec("chr1", 250, "T", "C", "60", "PASS", "QD=20", "GT:AD:DP:GQ:PL",
+			"0/0:20,0:20:60:0,60,600", "0/0:20,0:20:60:0,60,600",
+			"./.:35,5:40:0:0,0,0", "./.:40,0:40:0:0,0,0") +
+		// pos 280: normal passing BSA variant inside QTL -> KEPT
+		rec("chr1", 280, "A", "G", "60", "PASS", "QD=20", "GT:AD:DP:GQ:PL",
+			"0/0:20,0:20:60:0,60,600", "1/1:0,20:20:60:600,60,0",
+			"0/0:40,0:40:99:0,120,1200", "1/1:0,40:40:99:1200,120,0")
+
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "in.vcf")
+	if err := os.WriteFile(inPath, []byte(vcf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := parentsCfg()
+	cfg.HighParentDepth, cfg.LowParentDepth = 5, 5
+	cfg.HighBulkDepth, cfg.LowBulkDepth = 20, 20
+	cfg.VCF, cfg.OutputDir = inPath, dir
+
+	// Strict BSA filter keeps only pos 50 (outside QTL) and pos 280 — it drops pos 98 and pos 150!
+	sites, _, _, err := filter.HardFilterVcf(cfg, gatk(), "2p2b", []int{0, 1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sites) != 2 || sites[0].Pos != 50 || sites[1].Pos != 280 {
+		t.Fatalf("strict filter sites = %+v, want positions [50, 280]", sites)
+	}
+
+	// Candidate extraction for QTL chr1:100-300 rescues pos 98 and pos 150 alongside pos 280.
+	outPath := filepath.Join(dir, "gene_space", "candidates.vcf.gz")
+	counts, err := filter.ExtractCandidateVCF(cfg, gatk(), "2p2b", []int{0, 1, 2, 3},
+		[]filter.Region{{Chrom: "chr1", Start: 100, Stop: 300}}, outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(counts); n != 3 {
+		t.Fatalf("ExtractCandidateVCF kept %d records, want 3 (pos 98, 150, 280)", n)
+	}
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gr.Close()
+	var gotPos []string
+	sc := bufio.NewScanner(gr)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		cols := strings.SplitN(line, "\t", 3)
+		gotPos = append(gotPos, cols[1])
+	}
+	if strings.Join(gotPos, ",") != "98,150,280" {
+		t.Fatalf("candidate VCF positions = %v, want [98 150 280]", gotPos)
+	}
+}
+
+// readCandidates returns a bgzipped VCF's header and data lines.
+func readCandidates(t *testing.T, path string) (header, data []string) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gr.Close()
+	sc := bufio.NewScanner(gr)
+	for sc.Scan() {
+		if l := sc.Text(); strings.HasPrefix(l, "#") {
+			header = append(header, l)
+		} else {
+			data = append(data, l)
+		}
+	}
+	return header, data
+}
+
+// Candidate records are written whole (a multi-allelic genotype keeps its
+// allele numbers), without earlier effect annotations, and their counts come
+// back by mode slot. An indexed input is read through its .tbi to the same
+// result.
+func TestExtractCandidateVCFRecords(t *testing.T) {
+	ann := "##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional annotations\">\n"
+	vcf := strings.Replace(header("hp", "lp", "hb", "lb"), "#CHROM", ann+"#CHROM", 1) +
+		rec("chr1", 120, "A", "C,G", "60", "PASS", "QD=20;ANN=G|missense_variant;DP=200", "GT:AD:DP",
+			"0/0:20,0,0:20", "2/2:0,0,20:20", "0/2:25,1,24:50", "0/2:40,0,10:50") +
+		rec("chr1", 5000, "T", "A", "60", "PASS", "ANN=A|intron_variant", "GT:AD:DP",
+			"0/0:20,0:20", "1/1:0,20:20", "0/1:30,20:50", "0/1:20,30:50") +
+		rec("chr2", 300, "G", "T", "60", "PASS", "QD=20", "GT:AD:DP",
+			"0/0:20,0:20", "1/1:0,20:20", "0/1:30,20:50", "0/1:20,30:50")
+	dir := t.TempDir()
+	cfg := parentsCfg()
+	cfg.VCF = filepath.Join(dir, "in.vcf")
+	if err := os.WriteFile(cfg.VCF, []byte(vcf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	all := []filter.Region{{Chrom: "chr1", Start: 1, Stop: 10000}, {Chrom: "chr2", Start: 1, Stop: 1000}}
+	full := filepath.Join(dir, "full.vcf.gz")
+	counts, err := filter.ExtractCandidateVCF(cfg, gatk(), "2p2b", []int{0, 1, 2, 3}, all, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, data := readCandidates(t, full)
+	if len(data) != 3 {
+		t.Fatalf("want 3 candidate records, got %v", data)
+	}
+	for _, l := range hdr {
+		if strings.HasPrefix(l, "##INFO=<ID=ANN,") {
+			t.Errorf("ANN header line kept: %s", l)
+		}
+	}
+	if want := "chr1\t120\t.\tA\tC,G\t60\tPASS\tQD=20;DP=200\tGT:AD:DP\t0/0:20,0,0:20\t2/2:0,0,20:20\t0/2:25,1,24:50\t0/2:40,0,10:50"; data[0] != want {
+		t.Errorf("multi-allelic record changed:\n got %s\nwant %s", data[0], want)
+	}
+	if !strings.Contains(data[1], "\tPASS\t.\t") {
+		t.Errorf("annotation-only INFO not emptied: %s", data[1])
+	}
+	sc, ok := counts[filter.SiteKey{Chrom: "chr1", Pos: 120, Ref: "A", Alt: "C,G"}]
+	if !ok {
+		t.Fatalf("no counts for chr1:120 (have %v)", counts)
+	}
+	if fmt.Sprint(sc.AD[filter.SlotHB], sc.AD[filter.SlotLB], sc.GT[filter.SlotLP]) != "[25 1 24] [40 0 10] [2 2]" {
+		t.Errorf("counts by slot: %+v", sc)
+	}
+
+	// Mode without parents: parent slots empty.
+	c2, err := filter.ExtractCandidateVCF(func() utils.AnalysisConfig {
+		c := bulksCfg()
+		c.VCF, c.HighBulkIdx, c.LowBulkIdx = cfg.VCF, 2, 3
+		return c
+	}(), gatk(), "2b", []int{2, 3}, all, filepath.Join(dir, "b.vcf.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc := c2[filter.SiteKey{Chrom: "chr2", Pos: 300, Ref: "G", Alt: "T"}]; sc.AD[filter.SlotHP] != nil || sc.AD[filter.SlotHB] == nil {
+		t.Errorf("2b slots: %+v", sc)
+	}
+
+	// The bgzipped, indexed output read back through its .tbi for a subset of
+	// the regions gives the same records as a full scan.
+	if _, err := os.Stat(full + ".tbi"); err != nil {
+		t.Fatal(err)
+	}
+	sub := []filter.Region{{Chrom: "chr1", Start: 4000, Stop: 6000}, {Chrom: "chrX", Start: 1, Stop: 10}}
+	cfgIdx := cfg
+	cfgIdx.VCF = full
+	cIdx, err := filter.ExtractCandidateVCF(cfgIdx, gatk(), "2p2b", []int{0, 1, 2, 3}, sub, filepath.Join(dir, "idx.vcf.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cScan, err := filter.ExtractCandidateVCF(cfg, gatk(), "2p2b", []int{0, 1, 2, 3}, sub, filepath.Join(dir, "scan.vcf.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dIdx := readCandidates(t, filepath.Join(dir, "idx.vcf.gz"))
+	_, dScan := readCandidates(t, filepath.Join(dir, "scan.vcf.gz"))
+	if len(cIdx) != 1 || !reflect.DeepEqual(cIdx, cScan) || !reflect.DeepEqual(dIdx, dScan) {
+		t.Errorf("indexed read differs from scan:\n%v\n%v", dIdx, dScan)
+	}
+
+	// Nothing in the regions: no output file.
+	none := filepath.Join(dir, "none.vcf.gz")
+	c0, err := filter.ExtractCandidateVCF(cfg, gatk(), "2p2b", []int{0, 1, 2, 3}, []filter.Region{{Chrom: "chr1", Start: 7000, Stop: 8000}}, none)
+	if err != nil || len(c0) != 0 {
+		t.Fatalf("empty regions: %v, %v", c0, err)
+	}
+	if _, err := os.Stat(none); !os.IsNotExist(err) {
+		t.Errorf("empty candidate VCF left behind (%v)", err)
+	}
+}
+
+// Positions exceeding 2^29 bp (~536.8 Mb, e.g. onion) must short-circuit .tbi
+// buffering (keeping memory O(1)), avoid writing a corrupt .tbi, and fall back
+// to a .csi index when tabix is available.
+func TestLargeCoordinatesShortCircuitTBIAndWriteCSI(t *testing.T) {
+	vcf := header("hp", "lp", "hb", "lb") +
+		rec("Chr1", 1000, "A", "T", "60", "PASS", "QD=20", "GT:AD:DP:GQ",
+			"0/0:20,0:20:60", "1/1:0,20:20:60", "0/1:30,30:60:99", "0/1:30,30:60:99") +
+		rec("Chr1", 600_000_000, "C", "G", "60", "PASS", "QD=20", "GT:AD:DP:GQ",
+			"0/0:20,0:20:60", "1/1:0,20:20:60", "0/1:30,30:60:99", "0/1:30,30:60:99")
+
+	out := run(t, vcf, parentsCfg(), gatk(), "2p2b", []int{0, 1, 2, 3})
+	if len(out.sites) != 2 || out.sites[1].Pos != 600_000_000 {
+		t.Fatalf("sites = %+v, want 2 sites with pos 600000000", out.sites)
+	}
+	hfPath := filepath.Join(out.dir, "stats", "GoBSAseq.2p2b.hardfiltered.vcf.gz")
+	if _, err := os.Stat(hfPath + ".tbi"); err == nil {
+		t.Fatal("unexpected .tbi written for coordinates > 2^29 bp")
+	}
+	if _, err := exec.LookPath("tabix"); err == nil {
+		if _, err := os.Stat(hfPath + ".csi"); err != nil {
+			t.Fatalf("expected .csi fallback index when tabix is available: %v", err)
+		}
 	}
 }

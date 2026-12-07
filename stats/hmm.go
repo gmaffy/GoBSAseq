@@ -28,7 +28,8 @@ import (
 // Linkage. A unit switches from high to low between SNPs with probability
 // a = 2(1−π)·r and from low to high with b = 2π·r, where r is the per-meiosis
 // Haldane recombination fraction of the gap times the population's map
-// expansion (F2 1, F3 1.5, F4 1.75, RIL 2, BCn n, BCnF2 n+1). This keeps π
+// expansion (utils.Population.MapExpansion: F2 1, F3 1.5, F4 1.75, RIL 2,
+// BC1 1, BC2 4/3, BC1F2 4/3, …). This keeps π
 // stationary and gives the pool frequency the correct linkage
 // autocorrelation, 1 − a − b = 1 − 2r (exact for F2).
 //

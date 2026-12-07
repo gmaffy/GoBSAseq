@@ -23,8 +23,6 @@ type HardFilterConfig struct {
 
 type AnalysisConfig struct {
 	VCF string
-	// VCFInfoIDs lists the INFO keys declared in the input VCF header.
-	VCFInfoIDs map[string]bool
 
 	HighParFwdReads  string
 	HighParRevReads  string
@@ -66,6 +64,12 @@ type AnalysisConfig struct {
 	// Off by default: such sites may be non-segregating, but they may also be
 	// QTL markers where the bulk is fixed for the parent's allele.
 	RequireNonParentAllele bool
+	// AllowMissingBulkGT allows bulk samples with missing GT (./. or .) when
+	// AD is usable and PL is not explicitly all-zero (0,0,0), e.g. for custom
+	// or GQ-masked VCFs that lack PL/GQ fields. Bulks with informative PL or
+	// GQ > 0 are rescued automatically even when this flag is false; parents
+	// always require a called homozygous GT.
+	AllowMissingBulkGT bool
 	// RefParent says which parent the reference genome is, for bulks-only (2b)
 	// mode: "high" (REF is the high-parent allele), "low" (ALT is) or "none"
 	// (unknown, or the reference is not a parent). With "none" the sign of ΔSI
@@ -135,10 +139,13 @@ type AnalysisConfig struct {
 	Cds           string
 	GeneDesc      string
 	Prg           string
+	// Trait is the genome-whisperer gene-space profile ("" = its default);
+	// MinConcordance the concordance a variant needs to count (0 = 0.9).
+	Trait          string
+	MinConcordance float64
 
 	Merger             string
 	Caller             string
-	NoMerging          bool
 	DeepVariantVersion string
 	ModelType          string
 	Verbose            bool

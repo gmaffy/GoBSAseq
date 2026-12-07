@@ -1,9 +1,7 @@
 package run
 
 import (
-	"compress/gzip"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -14,31 +12,14 @@ import (
 	bam2 "github.com/biogo/hts/bam"
 	"github.com/fatih/color"
 	"github.com/gmaffy/GoBSAseq/filter"
+	"github.com/gmaffy/GoBSAseq/genespace"
 	"github.com/gmaffy/GoBSAseq/plots"
 	"github.com/gmaffy/GoBSAseq/stats"
 	"github.com/gmaffy/GoBSAseq/utils"
 	utils2 "github.com/gmaffy/genome-whisperer/utils"
 	"github.com/gmaffy/genome-whisperer/variants"
+	"golang.org/x/term"
 )
-
-func openVCF(path string) (io.Reader, func(), error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	cleanup := func() { f.Close() }
-
-	if strings.HasSuffix(path, ".gz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			f.Close()
-			return nil, nil, err
-		}
-		cleanup = func() { gz.Close(); f.Close() }
-		return gz, cleanup, nil
-	}
-	return f, cleanup, nil
-}
 
 func promptForSampleChoice(sampleMap map[int]string, label string) (int, error) {
 	keys := slices.Sorted(maps.Keys(sampleMap))
@@ -66,21 +47,112 @@ func sampleIndexByName(sampleMap map[int]string, name string) (int, bool) {
 	return 0, false
 }
 
+// missingGeneSpaceParams lists the unset gene-space inputs that are required.
+// --gene-descriptions and --prg are optional: they only add description and
+// PRG-hit scoring.
 func missingGeneSpaceParams(cfg *utils.AnalysisConfig) []string {
 	var missing []string
 	if cfg.SnpEffDB == "" {
 		missing = append(missing, "SnpEffDB")
 	}
-	if cfg.GeneDesc == "" {
-		missing = append(missing, "GeneDesc")
-	}
-	if cfg.Prg == "" {
-		missing = append(missing, "Prg")
-	}
 	if cfg.Gff == "" {
 		missing = append(missing, "Gff")
 	}
 	return missing
+}
+
+func isInteractiveStdin() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+func validateGeneSpaceSetup(cfg *utils.AnalysisConfig) error {
+	if cfg.SnpEffDB == "" && cfg.Gff == "" && cfg.GeneDesc == "" && cfg.Prg == "" {
+		color.Yellow("Gene space analysis not configured; continuing without gene space analysis.")
+		return nil
+	}
+	if missing := missingGeneSpaceParams(cfg); len(missing) > 0 {
+		color.Yellow("Gene space analysis parameters missing (%s); continuing without gene space analysis.", strings.Join(missing, ", "))
+		return nil
+	}
+	for _, gsFile := range []string{cfg.Gff, cfg.GeneDesc, cfg.Prg} {
+		if gsFile != "" && !filePathExists(gsFile) {
+			return fmt.Errorf("gene space analysis requires %s to be present", gsFile)
+		}
+	}
+	return nil
+}
+
+func resolveAllSamples(cfg *utils.AnalysisConfig, sampleNames []string, interactive bool) error {
+	sampleMap := map[int]string{0: "None"}
+	for i, name := range sampleNames {
+		sampleMap[i+1] = name
+	}
+
+	roles := []struct {
+		label string
+		flag  string
+		name  *string
+		idx   *int
+	}{
+		{"HIGH PARENT", "-P", &cfg.HighParentName, &cfg.HighParentIdx},
+		{"LOW PARENT", "-P", &cfg.LowParentName, &cfg.LowParentIdx},
+		{"HIGH BULK", "-B", &cfg.HighBulkName, &cfg.HighBulkIdx},
+		{"LOW BULK", "-B", &cfg.LowBulkName, &cfg.LowBulkIdx},
+	}
+
+	for _, r := range roles {
+		if err := resolveSampleRole(r.name, r.idx, sampleMap, sampleNames, r.label, r.flag, interactive); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveSampleRole(name *string, idx *int, sampleMap map[int]string, sampleNames []string, label, flag string, interactive bool) error {
+	bold := color.New(color.Bold).SprintFunc()
+	trimmed := strings.TrimSpace(*name)
+	*name = trimmed
+
+	if strings.EqualFold(trimmed, "none") {
+		*name = "None"
+		*idx = -1
+		fmt.Printf("%s is: None (skipped)\n", label)
+		return nil
+	}
+
+	if trimmed != "" {
+		if k, ok := sampleIndexByName(sampleMap, trimmed); ok {
+			*idx = k - 1
+			delete(sampleMap, k)
+			fmt.Printf("%s is: %s\n", label, trimmed)
+			return nil
+		}
+		if slices.Contains(sampleNames, trimmed) {
+			return fmt.Errorf("%s %q is already assigned to another role", label, trimmed)
+		}
+		if !interactive {
+			return fmt.Errorf("%s %q is not in the VCF sample list %v", label, trimmed, sampleNames)
+		}
+		color.Yellow("%s %s is not part of the VCF sample list\n", label, trimmed)
+		color.Cyan("Choose the number corresponding to the appropriate %s", label)
+	} else if !interactive {
+		return fmt.Errorf("%s not specified and stdin is not interactive (pass %s, using None to skip)", label, flag)
+	} else {
+		color.Cyan("Choose the number corresponding to the appropriate %s", label)
+	}
+
+	choice, err := promptForSampleChoice(sampleMap, label)
+	if err != nil {
+		color.Red("%v", err)
+		return err
+	}
+	*name = sampleMap[choice]
+	*idx = choice - 1
+	if choice != 0 {
+		delete(sampleMap, choice)
+	}
+	fmt.Printf("\n-----------------------------------------------------------\n%s is: %s\n-----------------------------------------------------------\n\n", label, bold(*name))
+	return nil
 }
 
 func bsaseqType(cfg *utils.AnalysisConfig) (string, []int, error) {
@@ -152,6 +224,8 @@ func bsaSeqTypeBam(cfg *utils.AnalysisConfig) (string, map[string]BamInfo, error
 		}
 		cfg.HighParentName = hpBamName
 		bamMap["hp"] = BamInfo{Name: hpBamName, Path: hpBam}
+	} else {
+		cfg.HighParentName = "None"
 	}
 	if lp {
 		lpBamName, err := GetBamName(lpBam)
@@ -160,6 +234,8 @@ func bsaSeqTypeBam(cfg *utils.AnalysisConfig) (string, map[string]BamInfo, error
 		}
 		cfg.LowParentName = lpBamName
 		bamMap["lp"] = BamInfo{Name: lpBamName, Path: lpBam}
+	} else {
+		cfg.LowParentName = "None"
 	}
 	if hb {
 		hbBamName, err := GetBamName(hbBam)
@@ -168,6 +244,8 @@ func bsaSeqTypeBam(cfg *utils.AnalysisConfig) (string, map[string]BamInfo, error
 		}
 		cfg.HighBulkName = hbBamName
 		bamMap["hb"] = BamInfo{Name: hbBamName, Path: hbBam}
+	} else {
+		cfg.HighBulkName = "None"
 	}
 	if lb {
 		lbBamName, err := GetBamName(lbBam)
@@ -176,6 +254,8 @@ func bsaSeqTypeBam(cfg *utils.AnalysisConfig) (string, map[string]BamInfo, error
 		}
 		cfg.LowBulkName = lbBamName
 		bamMap["lb"] = BamInfo{Name: lbBamName, Path: lbBam}
+	} else {
+		cfg.LowBulkName = "None"
 	}
 
 	switch {
@@ -253,9 +333,9 @@ func bsaseq(cfg *utils.AnalysisConfig, hfcfg *utils.HardFilterConfig, btype stri
 	} else {
 		color.Yellow("Light filtering disabled. Filtering using GATK best practices ...")
 		color.Blue("SNPs")
-		fmt.Printf("QD > %v, QUAL > %v, SOR > %v, FS < %v, MQ > %v, MQRankSum > %v, ReadPosRankSum > %v \n", hfcfg.SNP_QD_Min, hfcfg.SNP_QUAL_Min, hfcfg.SNP_SOR_Max, hfcfg.SNP_FS_Max, hfcfg.SNP_MQ_Min, hfcfg.SNP_MQRankSum_Min, hfcfg.SNP_ReadPosRankSum_Min)
+		fmt.Printf("keep QD ≥ %v, QUAL ≥ %v, SOR ≤ %v, FS ≤ %v, MQ ≥ %v, MQRankSum ≥ %v, ReadPosRankSum ≥ %v (absent annotations pass)\n", hfcfg.SNP_QD_Min, hfcfg.SNP_QUAL_Min, hfcfg.SNP_SOR_Max, hfcfg.SNP_FS_Max, hfcfg.SNP_MQ_Min, hfcfg.SNP_MQRankSum_Min, hfcfg.SNP_ReadPosRankSum_Min)
 		color.Blue("Indels")
-		fmt.Printf("QD > %v, QUAL > %v, FS < %v, ReadPosRankSum > %v, SOR > %v \n\n", hfcfg.INDEL_QD_Min, hfcfg.INDEL_QUAL_Min, hfcfg.INDEL_FS_Max, hfcfg.INDEL_ReadPosRankSum_Min, hfcfg.INDEL_SOR_Max)
+		fmt.Printf("keep QD ≥ %v, QUAL ≥ %v, FS ≤ %v, ReadPosRankSum ≥ %v, SOR ≤ %v (absent annotations pass)\n\n", hfcfg.INDEL_QD_Min, hfcfg.INDEL_QUAL_Min, hfcfg.INDEL_FS_Max, hfcfg.INDEL_ReadPosRankSum_Min, hfcfg.INDEL_SOR_Max)
 	}
 
 	fmt.Printf("--------------------------------------------------------------------------------------------\n\n")
@@ -379,43 +459,76 @@ func bsaseq(cfg *utils.AnalysisConfig, hfcfg *utils.HardFilterConfig, btype stri
 	fmt.Printf("-------------------------------------------------------------------------------------------------\n\n")
 	color.Cyan("STEP 10/10: Gene space analysis ...\n")
 	// --------------------------------------------------- Gene Space ---------------------------------------------- //
-	if len(missingGeneSpaceParams(cfg)) == 0 {
-		hardFilteredVcfPath := filepath.Join(cfg.OutputDir, "stats", fmt.Sprintf("GoBSAseq.%s.hardfiltered.vcf.gz", btype))
-		if err := stats.GeneSpaceFromFinal(*cfg, btype, hardFilteredVcfPath, final); err != nil {
-			color.Red("Gene space analysis error: %v", err)
-			return err
-		}
-	} else {
+	if len(missingGeneSpaceParams(cfg)) > 0 {
 		color.Yellow("Skipping gene space analysis: required parameters not configured.")
+		return nil
 	}
-
+	ivs := genespace.Intervals(final, cfg.GeneSpaceSpan)
+	if len(ivs) == 0 {
+		color.Yellow("Skipping gene space analysis: no consensus QTLs.")
+		return nil
+	}
+	candPath := filepath.Join(cfg.OutputDir, "gene_space", fmt.Sprintf("GoBSAseq.%s.qtl_candidates.vcf.gz", btype))
+	counts, err := filter.ExtractCandidateVCF(*cfg, *hfcfg, btype, idxs, genespace.Regions(ivs), candPath)
+	if err != nil {
+		return fmt.Errorf("gene space: QTL candidate VCF: %w", err)
+	}
+	if len(counts) == 0 {
+		color.Yellow("Skipping gene space analysis: no candidate variants in the QTLs.")
+		return nil
+	}
+	color.Cyan("Extracted %d QTL-region candidate variants for gene-space annotation (%s).", len(counts), candPath)
+	p0, _ := stats.OneBulkP0(rawStats)
+	in := genespace.Input{
+		Cfg: *cfg, Mode: btype, VCF: candPath, Counts: counts,
+		Smoothed: smoothedStats, Thresholds: thresholds, OneBulkP0: p0,
+	}
+	if err := genespace.Run(in, ivs); err != nil {
+		color.Red("Gene space analysis error: %v", err)
+		return err
+	}
 	return nil
 }
 
+// invertedPolarityWarning flags a run whose consensus QTLs all point the
+// unexpected way, a hint that parent or bulk labels are swapped. Direction is
+// the sign of ΔSI, or of AFDev (bulk SI − p0) in one-bulk modes, so the
+// expected direction is "+" except in low-bulk-only modes, where an ordinary
+// QTL depletes the high-parent allele ("−").
 func invertedPolarityWarning(signed bool, btype string, final []stats.FinalQTL) string {
 	if !signed {
 		return ""
 	}
-	nPos, nNeg := 0, 0
+	hasHB, _, _, _ := stats.BulkFlags(btype)
+	nExpected, nInverted := 0, 0
 	for _, q := range final {
 		if !q.Consensus {
 			continue
 		}
-		switch q.Direction {
-		case "+":
-			nPos++
-		case "−", "-":
-			nNeg++
+		pos, neg := q.Direction == "+", q.Direction == "−" || q.Direction == "-"
+		if !hasHB {
+			pos, neg = neg, pos
+		}
+		switch {
+		case pos:
+			nExpected++
+		case neg:
+			nInverted++
 		}
 	}
-	if nNeg == 0 || nPos > 0 {
+	if nInverted == 0 || nExpected > 0 {
 		return ""
 	}
+	if !hasHB {
+		return fmt.Sprintf(
+			"Polarity note (%s): all %d consensus QTL(s) have positive direction (+): the Low bulk is enriched for the High-parent allele. "+
+				"If this is unexpected for your trait, check that the High/Low parent and bulk labels are not swapped.",
+			btype, nInverted)
+	}
 	return fmt.Sprintf(
-		"Polarity note (%s): all %d consensus QTL(s) have negative ΔSI direction (−), meaning the High bulk is enriched for the Low-parent allele (and/or the Low bulk for the High-parent allele). "+
-			"If this is unexpected for your trait polarity, verify that High/Low parent and High/Low bulk labels are not swapped (or that a single parent was not assigned to the opposite phenotypic role).",
-		btype, nNeg,
-	)
+		"Polarity note (%s): all %d consensus QTL(s) have negative direction (−): the High bulk is enriched for the Low-parent allele. "+
+			"If this is unexpected for your trait, check that the High/Low parent and bulk labels are not swapped.",
+		btype, nInverted)
 }
 
 func filePathExists(theFile string) bool {
@@ -425,82 +538,103 @@ func filePathExists(theFile string) bool {
 	return true
 }
 
+// GetBamName returns the sample name (@RG SM) of a BAM or CRAM file. Every
+// read group must name the same sample.
 func GetBamName(bam string) (string, error) {
-	if strings.HasSuffix(bam, ".bam") {
-		bamFile, err := os.Open(bam)
+	var header string
+	switch {
+	case strings.HasSuffix(bam, ".bam"):
+		f, err := os.Open(bam)
 		if err != nil {
-			fmt.Println("Failed to open bam file:", bam)
-
-			return fmt.Sprintf("Failed to open bam file: %s", bam), err
+			return "", fmt.Errorf("open %s: %w", bam, err)
 		}
-		defer bamFile.Close()
-		bamRdr, err := bam2.NewReader(bamFile, 2)
+		defer f.Close()
+		r, err := bam2.NewReader(f, 1)
 		if err != nil {
-			return fmt.Sprintf("%s is not a valid bam file", bam), err
+			return "", fmt.Errorf("%s is not a valid BAM file: %w", bam, err)
 		}
-		defer bamRdr.Close()
-
-		header := bamRdr.Header()
-		//fmt.Println(header)
-		for _, rg := range header.RGs() {
-			return rg.Name(), nil
-		}
-		return "", fmt.Errorf("no read group found")
-	} else if strings.HasSuffix(bam, ".cram") {
-
-		cmd := exec.Command("samtools", "view", "-H", bam)
-
-		out, err := cmd.Output()
+		defer r.Close()
+		text, err := r.Header().MarshalText()
 		if err != nil {
-			return "", fmt.Errorf("samtools failed for %s: %w", bam, err)
+			return "", fmt.Errorf("%s: header: %w", bam, err)
 		}
+		header = string(text)
+	case strings.HasSuffix(bam, ".cram"):
+		out, err := exec.Command("samtools", "view", "-H", bam).Output()
+		if err != nil {
+			return "", fmt.Errorf("samtools view -H %s: %w", bam, err)
+		}
+		header = string(out)
+	default:
+		return "", fmt.Errorf("%s: expected a .bam or .cram file", bam)
+	}
+	name, err := headerSampleName(header)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", bam, err)
+	}
+	return name, nil
+}
 
-		lines := strings.Split(string(out), "\n")
-
-		for _, line := range lines {
-			if strings.HasPrefix(line, "@RG") {
-				fields := strings.Split(line, "\t")
-				for _, f := range fields {
-					if strings.HasPrefix(f, "SM:") {
-						//fmt.Println("Sample:", strings.TrimPrefix(f, "SM:"))
-						return strings.TrimPrefix(f, "SM:"), nil
-					}
-				}
+// headerSampleName returns the one sample (SM) the @RG lines of a SAM header
+// name.
+func headerSampleName(header string) (string, error) {
+	var name string
+	nRG := 0
+	for line := range strings.Lines(header) {
+		if !strings.HasPrefix(line, "@RG\t") {
+			continue
+		}
+		nRG++
+		sm := ""
+		for _, f := range strings.Split(strings.TrimRight(line, "\r\n"), "\t") {
+			if v, ok := strings.CutPrefix(f, "SM:"); ok {
+				sm = v
 			}
 		}
-		return "", fmt.Errorf("no sample name found")
-
+		switch {
+		case sm == "":
+			return "", fmt.Errorf("read group without a sample (SM) tag: %s", strings.TrimSpace(line))
+		case name != "" && sm != name:
+			return "", fmt.Errorf("read groups name several samples (%s, %s); BSA needs one sample per file", name, sm)
+		}
+		name = sm
 	}
-	return "", fmt.Errorf("invalid bam file")
+	if nRG == 0 {
+		return "", fmt.Errorf("no @RG read group in the header")
+	}
+	return name, nil
+}
 
+// variantOptions maps the BSA config onto genome-whisperer's BAM-to-VCF
+// pipeline. Species and RefVer only name the output files: the snpEff
+// database when given, else the reference FASTA's base name. Merging and hard
+// filtering always run, since BSA needs one joint, filtered VCF.
+func variantOptions(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig, bams []string, outDir string) variants.Options {
+	name := cfg.SnpEffDB
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(cfg.Ref), filepath.Ext(cfg.Ref))
+	}
+	return variants.Options{
+		Bams:         bams,
+		OutDir:       outDir,
+		Species:      name,
+		RefVer:       name,
+		RefFasta:     cfg.Ref,
+		Caller:       cfg.Caller,
+		Merger:       cfg.Merger,
+		DVVer:        cfg.DeepVariantVersion,
+		ModelType:    cfg.ModelType,
+		GatkLogLevel: "WARNING",
+		HardFilter:   utils2.HardFilterConfig(hf),
+		Threads:      cfg.Threads,
+		Verbose:      cfg.Verbose,
+	}
 }
 
 func Run(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig) error {
 	// =========================================== Gene Space Check ================================================= //
-	if missing := missingGeneSpaceParams(cfg); len(missing) > 0 {
-		color.Yellow("Gene space analysis parameters missing: %s", strings.Join(missing, ", "))
-		color.Blue("Continue without gene space analysis? [y/N]: ")
-		var answer string
-		if _, err := fmt.Scan(&answer); err != nil {
-			return err
-		}
-		switch strings.ToLower(strings.TrimSpace(answer)) {
-		case "y", "yes":
-			color.Yellow("Continuing without gene space analysis.")
-
-		default:
-
-			return fmt.Errorf("missing gene space parameters: %s", strings.Join(missing, ", "))
-		}
-	} else {
-		gsFiles := []string{cfg.Gff, cfg.GeneDesc, cfg.Prg}
-
-		for _, gsFile := range gsFiles {
-			if !filePathExists(gsFile) {
-				fmt.Printf("Gene space analysis requires %s to be present\n", gsFile)
-				return fmt.Errorf("gene space analysis requires %s to be present", gsFile)
-			}
-		}
+	if err := validateGeneSpaceSetup(cfg); err != nil {
+		return err
 	}
 
 	// ============================================ Run Type ====================================================== //
@@ -511,8 +645,7 @@ func Run(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig) error {
 	fmt.Printf("Run type: %s\n", runType)
 
 	if runType == "reads" {
-		fmt.Printf("Running BSAseq with read-based analysis\n")
-		return nil
+		return fmt.Errorf("FASTQ input (--*-reads) is not supported yet: align the reads and pass --parents-bams/--bulks-bams, or call variants and pass -V")
 	}
 
 	if runType == "bams" {
@@ -538,14 +671,9 @@ func Run(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig) error {
 
 			return fmt.Errorf("failed to create vcfs directory: %w", err)
 		}
-		logFile := filepath.Join(cfg.OutputDir, "vcfs", "variant_calling.log")
-
 		// ----------------------------------------- Run variant calling ------------------------------------------- //
-		//threads, _ := strconv.Atoi(cfg.Threads)
-		vcfFile, err := variants.VariantCalling(bams, cfg.Ref, cfg.SnpEffDB, cfg.SnpEffDB, vcDir, cfg.Caller, cfg.Merger, false, false, utils2.HardFilterConfig(hf), cfg.Verbose, "WARNING", cfg.Threads, logFile, cfg.DeepVariantVersion, cfg.ModelType) //(cfg.Ref, bams, vcDir, cfg.SnpEffDB, 8, "INFO", cfg.Caller, cfg.Merger, logFile, cfg.DeepVariantVersion, cfg.ModelType, true, cfg.NoMerging)
+		vcfFile, err := variants.RunPipeline(variantOptions(cfg, hf, bams, vcDir))
 		if err != nil {
-			fmt.Printf("variant calling failed: %v\n", err)
-			// wrap and return the error so the caller receives context
 			return fmt.Errorf("failed to run variant calling: %w", err)
 		}
 		cfg.VCF = vcfFile
@@ -560,7 +688,6 @@ func Run(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig) error {
 
 	// ========================================== Open VCF ========================================================== //
 
-	bold := color.New(color.Bold).SprintFunc()
 	color.Cyan("=============================== Checking parameters =====================================================\n")
 	if !strings.HasSuffix(cfg.VCF, ".vcf.gz") && !strings.HasSuffix(cfg.VCF, ".vcf") {
 		return fmt.Errorf("VCF file must be a .vcf or .vcf.gz file")
@@ -571,185 +698,15 @@ func Run(cfg *utils.AnalysisConfig, hf utils.HardFilterConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to read VCF header %q: %w", cfg.VCF, err)
 	}
-	cfg.VCFInfoIDs = make(map[string]bool, len(hdr.Infos))
-	for id := range hdr.Infos {
-		cfg.VCFInfoIDs[id] = true
-	}
-
-	// ================================================ Sample Map ================================================== //
-	sampleNames := hdr.Samples
-	sampleMap := map[int]string{0: "None"}
-	for i, name := range sampleNames {
-		sampleMap[i+1] = name
-	}
 
 	// ================================================= Sample selection =========================================== //
+	sampleNames := hdr.Samples
 	color.Cyan("\n========================================== SAMPLE SELECTION =================================================\n\n")
 	fmt.Printf("Here are the samples found in your VCF file ...\n\n")
 	fmt.Println(sampleNames)
 
-	var highParentChoice int
-	var lowParentChoice int
-	var highBulkChoice int
-	var lowBulkChoice int
-
-	//fmt.Printf("------------------------------------- SAMPLE CHOICES ----------------------------------------\n\n")
-
-	// ------------------------------------------- High Parent ------------------------------------------------- //
-
-	if cfg.HighParentName == "" {
-		choice, err := promptForSampleChoice(sampleMap, "HIGH PARENT")
-		if err != nil {
-			color.Red("%v", err)
-			return err
-		}
-		highParentChoice = choice
-
-		cfg.HighParentName = sampleMap[highParentChoice]
-		fmt.Printf("\n-----------------------------------------------------------\nHIGH Parent is: %s\n-----------------------------------------------------------\n\n", bold(cfg.HighParentName))
-		if highParentChoice != 0 {
-			delete(sampleMap, highParentChoice)
-		}
-		cfg.HighParentIdx = highParentChoice - 1
-
-	} else {
-		fmt.Printf("HIGH parent is: %s \n\n", cfg.HighParentName)
-		if !slices.Contains(sampleNames, cfg.HighParentName) {
-			color.Yellow(" HIGH PARENT %s is not part of the VCF sample list\n", cfg.HighParentName)
-			color.Cyan("Choose the number corresponding to the appropriate HIGH parent")
-			choice, err := promptForSampleChoice(sampleMap, "HIGH PARENT")
-			if err != nil {
-				color.Red("%v", err)
-				return err
-			}
-			highParentChoice = choice
-			cfg.HighParentName = sampleMap[highParentChoice]
-			if highParentChoice != 0 {
-				delete(sampleMap, highParentChoice)
-			}
-			cfg.HighParentIdx = highParentChoice - 1
-			fmt.Printf("\n-----------------------------------------------------------\nHIGH Parent is: %s\n-----------------------------------------------------------\n\n", bold(cfg.HighParentName))
-		} else if k, ok := sampleIndexByName(sampleMap, cfg.HighParentName); ok {
-			cfg.HighParentIdx = k - 1
-			delete(sampleMap, k)
-		}
-	}
-
-	// ---------------------------------------------- Low Parent ------------------------------------------------- //
-
-	if cfg.LowParentName == "" {
-		choice, err := promptForSampleChoice(sampleMap, "LOW PARENT")
-		if err != nil {
-			color.Red("%v", err)
-			return err
-		}
-		lowParentChoice = choice
-		cfg.LowParentName = sampleMap[lowParentChoice]
-		if lowParentChoice != 0 {
-			delete(sampleMap, lowParentChoice)
-		}
-		cfg.LowParentIdx = lowParentChoice - 1
-		fmt.Printf("\n-----------------------------------------------------------\nLOW Parent is: %s\n-----------------------------------------------------------\n\n", bold(cfg.LowParentName))
-	} else {
-		fmt.Printf("LOW parent is: %s \n\n", cfg.LowParentName)
-
-		if !slices.Contains(sampleNames, cfg.LowParentName) {
-			color.Yellow("LOW PARENT %s is not part of the VCF sample list\n", cfg.LowParentName)
-			color.Cyan("Choose the number corresponding to the appropriate LOW parent")
-			choice, err := promptForSampleChoice(sampleMap, "LOW PARENT")
-			if err != nil {
-				color.Red("%v", err)
-				return err
-			}
-			lowParentChoice = choice
-			cfg.LowParentName = sampleMap[lowParentChoice]
-			if lowParentChoice != 0 {
-				delete(sampleMap, lowParentChoice)
-			}
-			cfg.LowParentIdx = lowParentChoice - 1
-			fmt.Printf("\n-----------------------------------------------------------\nLOW Parent is: %s\n-----------------------------------------------------------\n\n", bold(cfg.LowParentName))
-		} else if k, ok := sampleIndexByName(sampleMap, cfg.LowParentName); ok {
-			cfg.LowParentIdx = k - 1
-			delete(sampleMap, k)
-		}
-
-	}
-
-	// --------------------------------------------------- High Bulk ------------------------------------------------ //
-
-	if cfg.HighBulkName == "" {
-		color.Cyan("Choose the number corresponding to the appropriate HIGH BULK")
-		choice, err := promptForSampleChoice(sampleMap, "HIGH BULK")
-		if err != nil {
-			color.Red("%v", err)
-			return err
-		}
-		highBulkChoice = choice
-
-		cfg.HighBulkName = sampleMap[highBulkChoice]
-		fmt.Printf("\n-----------------------------------------------------------\nHIGH BULK is: %s\n-----------------------------------------------------------\n\n", bold(cfg.HighBulkName))
-		if highBulkChoice != 0 {
-			delete(sampleMap, highBulkChoice)
-		}
-		cfg.HighBulkIdx = highBulkChoice - 1
-	} else {
-		fmt.Printf("HIGH bulk is: %s \n\n", cfg.HighBulkName)
-		if !slices.Contains(sampleNames, cfg.HighBulkName) {
-			color.Yellow(" HIGH BULK %s is not part of the VCF sample list\n", cfg.HighBulkName)
-			color.Cyan("Choose the number corresponding to the appropriate HIGH BULK")
-			choice, err := promptForSampleChoice(sampleMap, "HIGH BULK")
-			if err != nil {
-				color.Red("%v", err)
-				return err
-			}
-			highBulkChoice = choice
-			cfg.HighBulkName = sampleMap[highBulkChoice]
-			if highBulkChoice != 0 {
-				delete(sampleMap, highBulkChoice)
-			}
-			cfg.HighBulkIdx = highBulkChoice - 1
-		} else if k, ok := sampleIndexByName(sampleMap, cfg.HighBulkName); ok {
-			cfg.HighBulkIdx = k - 1
-			delete(sampleMap, k)
-		}
-	}
-
-	// ---------------------------------------------- Low Bulk ------------------------------------------------ //
-
-	if cfg.LowBulkName == "" {
-		color.Cyan("Choose the number corresponding to the appropriate LOW BULK")
-		choice, err := promptForSampleChoice(sampleMap, "LOW BULK")
-		if err != nil {
-			color.Red("%v", err)
-			return err
-		}
-		lowBulkChoice = choice
-		cfg.LowBulkName = sampleMap[lowBulkChoice]
-		fmt.Printf("\n-----------------------------------------------------------\nLOW BULK is: %s\n-----------------------------------------------------------\n\n", bold(cfg.LowBulkName))
-		if lowBulkChoice != 0 {
-			delete(sampleMap, lowBulkChoice)
-		}
-		cfg.LowBulkIdx = lowBulkChoice - 1
-	} else {
-		fmt.Printf("LOW bulk is: %s \n\n", cfg.LowBulkName)
-		if !slices.Contains(sampleNames, cfg.LowBulkName) {
-			color.Yellow(" LOW BULK %s is not part of the VCF sample list\n", cfg.LowBulkName)
-			color.Cyan("Choose the number corresponding to the appropriate LOW BULK")
-			choice, err := promptForSampleChoice(sampleMap, "LOW BULK")
-			if err != nil {
-				color.Red("%v", err)
-				return err
-			}
-			lowBulkChoice = choice
-			cfg.LowBulkName = sampleMap[lowBulkChoice]
-			if lowBulkChoice != 0 {
-				delete(sampleMap, lowBulkChoice)
-			}
-			cfg.LowBulkIdx = lowBulkChoice - 1
-		} else if k, ok := sampleIndexByName(sampleMap, cfg.LowBulkName); ok {
-			cfg.LowBulkIdx = k - 1
-			delete(sampleMap, k)
-		}
+	if err := resolveAllSamples(cfg, sampleNames, isInteractiveStdin()); err != nil {
+		return err
 	}
 
 	// ================================================== Run ================================================== //

@@ -16,6 +16,8 @@ type SampleAD struct {
 	DP              int32 // FORMAT/DP, -1 if absent
 	GQ              int32 // FORMAT/GQ, -1 if absent
 	HasAD           bool  // allele depths were present and well-formed
+	HasPL           bool  // FORMAT/PL was present and well-formed
+	PLInformative   bool  // FORMAT/PL had at least one non-zero likelihood (not 0,0,0)
 	// Genotype allele counts in the biallelic view: REF, target ALT, any other
 	// ALT, and missing ('.') alleles.
 	GTRef, GTAlt, GTOther, GTMissing uint8
@@ -46,12 +48,14 @@ func (s SampleAD) GT() []int {
 // rawSample is a parsed sample column (all alleles). Slices point into
 // per-worker scratch space and are only valid while the record is processed.
 type rawSample struct {
-	text  []byte
-	ad    []int32 // REF + every ALT; nil if absent or malformed
-	dp    int32
-	gq    int32
-	gt    []int8 // allele indices, -1 missing
-	ploid int
+	text          []byte
+	ad            []int32 // REF + every ALT; nil if absent or malformed
+	dp            int32
+	gq            int32
+	hasPL         bool
+	plInformative bool
+	gt            []int8 // allele indices, -1 missing
+	ploid         int
 }
 
 // splitTabs splits the first n tab-separated fields of line into cols and
@@ -107,12 +111,12 @@ func parseFloatField(b []byte) (float64, bool) {
 
 // formatIndex records the position of the FORMAT keys the filter reads.
 type formatIndex struct {
-	keys                   [][]byte
-	gt, ad, dp, gq, ro, ao int
+	keys                       [][]byte
+	gt, ad, dp, gq, pl, ro, ao int
 }
 
 func parseFormat(format []byte, keys [][]byte) formatIndex {
-	fi := formatIndex{gt: -1, ad: -1, dp: -1, gq: -1, ro: -1, ao: -1}
+	fi := formatIndex{gt: -1, ad: -1, dp: -1, gq: -1, pl: -1, ro: -1, ao: -1}
 	keys = keys[:0]
 	for i := 0; ; i++ {
 		j := bytes.IndexByte(format, ':')
@@ -130,6 +134,8 @@ func parseFormat(format []byte, keys [][]byte) formatIndex {
 			fi.dp = i
 		case "GQ":
 			fi.gq = i
+		case "PL":
+			fi.pl = i
 		case "RO":
 			fi.ro = i
 		case "AO":
@@ -142,6 +148,36 @@ func parseFormat(format []byte, keys [][]byte) formatIndex {
 	}
 	fi.keys = keys
 	return fi
+}
+
+// parsePLInformative inspects a comma-separated FORMAT/PL field without
+// allocating. hasPL is true when at least two non-negative integer entries are
+// present; informative is true when at least one entry is > 0 (distinguishing
+// real genotype likelihoods from GATK uncalled 0,0,0 blocks).
+func parsePLInformative(b []byte) (hasPL, informative bool) {
+	if len(b) == 0 || (len(b) == 1 && b[0] == '.') {
+		return false, false
+	}
+	count := 0
+	for {
+		j := bytes.IndexByte(b, ',')
+		e := b
+		if j >= 0 {
+			e = b[:j]
+		}
+		v, ok := atoi32(e)
+		if !ok {
+			return false, false
+		}
+		count++
+		if v > 0 {
+			informative = true
+		}
+		if j < 0 {
+			return count >= 2, count >= 2 && informative
+		}
+		b = b[j+1:]
+	}
 }
 
 // parseIntList parses "a,b,c" into dst; ok=false if any element is missing or
@@ -169,7 +205,7 @@ func parseIntList(b []byte, dst []int32) ([]int32, bool) {
 // parseSample fills rs from one sample column. nAlleles = 1 + number of ALTs.
 func parseSample(col []byte, fi *formatIndex, nAlleles int, rs *rawSample, adBuf []int32, gtBuf []int8) ([]int32, []int8) {
 	rs.text = col
-	rs.ad, rs.gt, rs.dp, rs.gq, rs.ploid = nil, nil, -1, -1, 0
+	rs.ad, rs.gt, rs.dp, rs.gq, rs.hasPL, rs.plInformative, rs.ploid = nil, nil, -1, -1, false, false, 0
 	var ro, ao []byte
 	for i := 0; ; i++ {
 		j := bytes.IndexByte(col, ':')
@@ -213,6 +249,8 @@ func parseSample(col []byte, fi *formatIndex, nAlleles int, rs *rawSample, adBuf
 			} else if f, ok := parseFloatField(v); ok { // some callers write float GQ
 				rs.gq = int32(f)
 			}
+		case fi.pl:
+			rs.hasPL, rs.plInformative = parsePLInformative(v)
 		case fi.ro:
 			ro = v
 		case fi.ao:
@@ -241,7 +279,7 @@ func parseSample(col []byte, fi *formatIndex, nAlleles int, rs *rawSample, adBuf
 
 // biallelicView projects a raw sample onto REF vs ALT allele alt (1-based).
 func biallelicView(rs *rawSample, alt int) SampleAD {
-	s := SampleAD{DP: rs.dp, GQ: rs.gq}
+	s := SampleAD{DP: rs.dp, GQ: rs.gq, HasPL: rs.hasPL, PLInformative: rs.plInformative}
 	if rs.ad != nil {
 		s.HasAD = true
 		s.Ref = rs.ad[0]

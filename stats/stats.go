@@ -397,6 +397,26 @@ func oneBulkP0ByPolarity(mode string, sites []filter.Site, bulk int, theory floa
 	return p0
 }
 
+// OneBulkP0 returns the one-bulk null frequency of the high-parent allele
+// that RawStats used where that allele is REF ([0]) and where it is ALT ([1]).
+// ok is false when raw has no one-bulk site of either polarity.
+func OneBulkP0(raw []BSAstats) (p0 [2]float64, ok bool) {
+	var seen [2]bool
+	for i := range raw {
+		k := 0
+		if raw[i].HighIsAlt {
+			k = 1
+		}
+		if !seen[k] && raw[i].OneBulkP0 > 0 {
+			p0[k], seen[k] = raw[i].OneBulkP0, true
+			if seen[0] && seen[1] {
+				return p0, true
+			}
+		}
+	}
+	return p0, false
+}
+
 func clampP0(p float64) float64 { return math.Min(math.Max(p, 0.01), 0.99) }
 
 // interquartileMean is the mean of the middle half of sorted v.

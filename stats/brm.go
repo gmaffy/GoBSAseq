@@ -100,6 +100,22 @@ func (m *brmModel) z(s *SmoothedStats, rho float64) float64 {
 	return math.Abs(m.signal(s)) / sd
 }
 
+// BRMScorer is BRM's test at a smoothed marker, for use outside stats.
+type BRMScorer struct{ m *brmModel }
+
+// NewBRMScorer returns the mode's BRM test.
+func NewBRMScorer(cfg utils.AnalysisConfig, bsaType string) (BRMScorer, error) {
+	m, err := newBRMModel(cfg, bsaType)
+	return BRMScorer{m}, err
+}
+
+// Signal is the marker's BRM signal: smoothed signed ΔSI, SmAFDev (one
+// bulk), or the polarity-free |ΔAF| estimate (2b without --ref-parent).
+func (b BRMScorer) Signal(s *SmoothedStats) float64 { return b.m.signal(s) }
+
+// Z is |Signal|/σ, BRM-significant when ≥ Thresholds.BRMU.
+func (b BRMScorer) Z(s *SmoothedStats, rho float64) float64 { return b.m.z(s, rho) }
+
 // blocks scans one chromosome's markers (sorted by position) for runs with
 // |signal| ≥ u·σ.
 func (m *brmModel) blocks(chrom string, stats []SmoothedStats, rho, u float64) []BRMBlock {
